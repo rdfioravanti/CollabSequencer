@@ -35,6 +35,8 @@ export interface RoomApi {
   room: RoomState | null;
   users: PresenceUser[];
   status: ConnectionStatus;
+  /** Server-reported error (e.g. join rejected for a bad password). Null when healthy. */
+  error: string | null;
   /** Chat messages for this room session (ephemeral, capped at MAX_CHAT). */
   chatMessages: ChatMessage[];
   sendChat: (text: string) => void;
@@ -78,9 +80,12 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
   const [room, setRoom] = useState<RoomState | null>(null);
   const [users, setUsers] = useState<PresenceUser[]>([]);
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
+  const [error, setError] = useState<string | null>(null);
   const [snapshotId, setSnapshotId] = useState<string | null>(null);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const socketRef = useRef<SyncSocket | null>(null);
+  // Mirror of `room` for use inside socket callbacks (which close over state).
+  const roomRef = useRef<RoomState | null>(null);
 
   // Undo/redo history (client-side only, tracks local actions)
   const historyRef = useRef<HistoryEntry[]>([]);
@@ -90,13 +95,20 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
   const ignoreNextBroadcastRef = useRef(false);
 
   useEffect(() => {
+    roomRef.current = null;
     // Don't connect until the user has committed a name + room code (landing gate).
     if (!roomId || !userName) {
       setStatus('closed');
+      setError(null);
       return;
     }
+    // Fresh attempt: clear any error from a previous connection.
+    setError(null);
     const socket = new SyncSocket(roomId, userId, userName, password, {
-      onRoomSync: (state: RoomState) => setRoom(state),
+      onRoomSync: (state: RoomState) => {
+        roomRef.current = state;
+        setRoom(state);
+      },
       onStatus: setStatus,
       onMessage: (msg: ServerMessage) => {
         switch (msg.type) {
@@ -255,7 +267,25 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
             setSnapshotId(msg.payload.snapshotId);
             break;
           case 'snapshot.loaded':
+            roomRef.current = msg.payload.room;
             setRoom(msg.payload.room);
+            break;
+          case 'room.state':
+            // Full state push (pattern add/remove/rename, song reorder, password).
+            roomRef.current = msg.payload.room;
+            setRoom(msg.payload.room);
+            break;
+          case 'error':
+            // Server rejected something — most importantly a join (bad/missing
+            // password). Surface it instead of hanging on "Connecting…".
+            setError(msg.payload.message || msg.payload.code);
+            // A failed join means we never got into the room; stop pretending to
+            // connect. Transient errors after a successful join keep the socket
+            // open and leave status alone.
+            if (!roomRef.current) {
+              setStatus('closed');
+              socket.close(); // no point staying connected when we were rejected
+            }
             break;
           default:
             break;
@@ -264,7 +294,10 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
     });
     socketRef.current = socket;
     socket.connect();
-    return () => socket.close();
+    return () => {
+      roomRef.current = null;
+      socket.close();
+    };
   }, [roomId, userId, userName]);
 
   const send = useCallback((msg: Parameters<SyncSocket['send']>[0]) => {
@@ -648,7 +681,7 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
     }
   }, [send]);
 
-  return { room, users, status, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo };
+  return { room, users, status, error, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo };
 }
 
 /** Stable per-tab user id (survives reloads via sessionStorage). */

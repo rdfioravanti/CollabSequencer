@@ -590,9 +590,16 @@ body {
 .loading {
   flex: 1;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 14px;
   color: var(--text-dim);
+}
+
+.loading-error {
+  color: #f87171;
+  font-size: 15px;
 }
 
 /* ---- Room code badge (header) ---- */
@@ -886,6 +893,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* Fill the space between the left edge and the anchored side panel. Without
+     this the wrapper shrink-wraps its content, so the grid's width (and the
+     side panel's position) shifts as the bar count / zoom changes. */
+  flex: 1;
   min-width: 0;
 }
 

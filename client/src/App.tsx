@@ -56,7 +56,7 @@ export default function App() {
   // Retrieve password from sessionStorage if available (set during room entry)
   const roomPassword = typeof window !== 'undefined' ? sessionStorage.getItem('collab-room-password') ?? undefined : undefined;
 
-  const { room, users, status, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
+  const { room, users, status, error: roomError, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
     useRoom(roomCode ?? '', userId, userName ?? '', roomPassword);
 
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
@@ -94,18 +94,15 @@ export default function App() {
   const handleEnterRoom = (name: string, code: string, password?: string) => {
     setStoredUserName(name);
     setRoomCodeInUrl(code);
+    // Store the password for this session — or clear any stale one from a
+    // previous room so a leftover password can't reject this join.
+    if (password) sessionStorage.setItem('collab-room-password', password);
+    else sessionStorage.removeItem('collab-room-password');
     setUserName(name);
     setRoomCode(code);
-    // Store password in sessionStorage for this session (not persisted across reloads)
-    if (password) sessionStorage.setItem('collab-room-password', password);
   };
 
-  // --- Landing gate -----------------------------------------------------------
-  if (!userName || !roomCode || !engine) {
-    return <LandingPage initialCode={getRoomCodeFromUrl() ?? ''} onEnter={handleEnterRoom} />;
-  }
-
-  // --- Room UI ---------------------------------------------------------------
+  // Derived room state (null-safe so it's fine before the landing gate)
   const pattern = room ? getCurrentPattern(room) : null;
   const selectedTrack = pattern?.tracks.find((t) => t.id === selectedTrackId) ?? pattern?.tracks[0] ?? null;
   const steps = pattern ? totalSteps(pattern) : 32;
@@ -196,6 +193,13 @@ export default function App() {
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, [undo, redo, room, selectedTrack, updateTransport, setTrackMeta, removeTrack, resizePattern, reorderTrack, cycleTrack]);
+
+  // --- Landing gate -----------------------------------------------------------
+  // Must come AFTER every hook — React requires a stable hook order across
+  // renders, and entering a room flips this condition.
+  if (!userName || !roomCode || !engine) {
+    return <LandingPage initialCode={getRoomCodeFromUrl() ?? ''} onEnter={handleEnterRoom} />;
+  }
 
   return (
     <div className="app">
@@ -336,7 +340,24 @@ export default function App() {
           <ShareBar engine={engine} onSaveSnapshot={() => saveSnapshot()} snapshotId={snapshotId} />
         </>
       ) : (
-        <div className="loading">Connecting to room {roomCode}…</div>
+        <div className="loading">
+          {roomError ? (
+            <>
+              <span className="loading-error">{roomError}</span>
+              <button
+                className="btn-leave-room"
+                onClick={() => {
+                  sessionStorage.removeItem('collab-room-password');
+                  window.location.href = window.location.pathname;
+                }}
+              >
+                Back to landing page
+              </button>
+            </>
+          ) : (
+            <>Connecting to room {roomCode}…</>
+          )}
+        </div>
       )}
     </div>
   );

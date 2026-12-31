@@ -394,7 +394,9 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
           <div
             className="measure-highlight"
             style={{
-              left: `${140 + selectedMeasureIndex * pattern.stepsPerBar * (stepWidth + 3)}px`,
+              // 10px grid padding + 140px label column (absolutely positioned
+              // children are placed relative to the padding box).
+              left: `${10 + 140 + selectedMeasureIndex * pattern.stepsPerBar * (stepWidth + 3)}px`,
               width: `${pattern.stepsPerBar * (stepWidth + 3)}px`
             }}
           />
@@ -539,10 +541,12 @@ function Playhead({ engine, steps, stepWidth }: { engine: SequencerEngine; steps
       lastStep.current = step;
       const el = colRef.current;
       if (!el) return;
-      // Move the highlight column: 140px label + step position with gaps.
-      // Each step occupies (stepWidth + 3px gap) in the grid.
+      // Move the highlight column: 10px grid padding + 140px label + step
+      // position with gaps. Each step occupies (stepWidth + 3px gap) in the
+      // grid. Absolutely positioned children are placed relative to the
+      // padding box, so the padding offset is required to line up with cells.
       const gap = 3;
-      const xPosition = 140 + step * (stepWidth + gap);
+      const xPosition = 10 + 140 + step * (stepWidth + gap);
       el.style.transform = `translateX(${xPosition}px)`;
       el.style.width = `${stepWidth}px`;
     });
@@ -564,12 +568,16 @@ const RemoteCursor = memo(function RemoteCursor({
   stepWidth: number;
 }) {
   const gap = 3;
-  // Center the line on the step cell (it's only 2px wide, so half a cell is
-  // stepWidth/2 + gap — without this it sits on the cell's left edge).
-  const xPosition = 140 + step * (stepWidth + gap) + stepWidth / 2;
+  // The grid container has 10px padding (see .step-grid), and absolutely
+  // positioned children are placed relative to the padding box — so the first
+  // step cell starts at 10 + 140px, not 140px. Without the padding offset the
+  // marker lands ~10px left of the hovered cell. The line's own 2px border is
+  // part of its box, so shift it left by half that width to put its center
+  // exactly on the cell's center.
+  const lineCenter = 10 + 140 + step * (stepWidth + gap) + stepWidth / 2;
 
   return (
-    <div className="remote-cursor" style={{ transform: `translateX(${xPosition}px)`, borderColor: color }}>
+    <div className="remote-cursor" style={{ transform: `translateX(${lineCenter - 1}px)`, borderColor: color }}>
       <span className="remote-cursor-label" style={{ backgroundColor: color, transform: 'translateX(-50%)' }}>{name}</span>
     </div>
   );

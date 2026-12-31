@@ -96,7 +96,9 @@ export class SyncSocket {
   /** Re-join to pull a fresh full state (used on version gaps and manual resync). */
   private resync(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.send({ type: 'join', payload: { roomId: this.roomId, user: { id: this.userId, name: this.userName } } });
+      // Include the password: a re-join on a protected room without it would be
+      // rejected with `password_required` and leave us stuck.
+      this.send({ type: 'join', payload: { roomId: this.roomId, user: { id: this.userId, name: this.userName }, password: this.password } });
     }
   }
 
