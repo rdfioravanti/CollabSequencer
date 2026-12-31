@@ -13,13 +13,14 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getCurrentPattern } from '@collab/shared';
+import { applyStepNotes, applyStepNotesBatch, getCurrentPattern, mergeNotes, noteLen, resampleNotes, resizeNotes } from '@collab/shared';
 import type {
   AutomationLane,
   ChatMessage,
   PresenceUser,
   RoomState,
   ServerMessage,
+  StepNote,
   Track,
   TransportState,
 } from '@collab/shared';
@@ -45,11 +46,17 @@ export interface RoomApi {
   /** Send a step toggle. `on` omitted = flip. */
   toggleStep: (trackId: string, step: number, on?: boolean) => void;
   setVelocity: (trackId: string, step: number, velocity: number) => void;
+  /** Replace the full note list starting at one step of a pitched track. */
+  setStepNotes: (trackId: string, step: number, notes: StepNote[]) => void;
+  /**
+   * Commit a changed note layout for a piano track — used by the piano roll's
+   * edge-resize drag, which can move several start steps at once. `next` is the
+   * complete per-step note list; every step whose list differs gets a note.set.
+   */
+  setTrackNotes: (trackId: string, next: StepNote[][]) => void;
   setAutomation: (trackId: string, lane: AutomationLane) => void;
   updateAutomationSettings: (trackId: string, settings: Track['automationSettings']) => void;
-  updateMeasureSwing: (measureIndex: number, swing: number) => void;
-  resetSwingToGlobal: () => void;
-  updateTransport: (patch: Partial<Pick<TransportState, 'playing' | 'bpm' | 'position' | 'swing' | 'mode'>>) => void;
+  updateTransport: (patch: Partial<Pick<TransportState, 'playing' | 'bpm' | 'position' | 'mode'>>) => void;
   setTrackMeta: (trackId: string, patch: { muted?: boolean; volume?: number; name?: string }) => void;
   addTrack: (track: Track) => void;
   removeTrack: (trackId: string) => void;
@@ -68,12 +75,24 @@ export interface RoomApi {
 }
 
 interface HistoryEntry {
-  type: 'step.toggle' | 'velocity.set' | 'track.add' | 'track.remove' | 'pattern.resize' | 'pattern.reordered';
+  type: 'step.toggle' | 'velocity.set' | 'note.set' | 'note.set.batch' | 'track.add' | 'track.remove' | 'pattern.resize' | 'pattern.reordered';
   before: RoomState;
   after: RoomState;
   payload: any; // Original message payload for redo
+  /**
+   * For note.set: the prior note list of every step the change touched. A single
+   * edge-resize can move several start steps, so undo has to restore all of them.
+   */
+  undoNotes?: { step: number; notes: StepNote[] }[];
   /** True when the entry changes grid resolution — undo/redo can't invert it server-side. */
   skipServerSync?: boolean;
+}
+
+/** Resize an array to `len`, padding with `fill` or truncating. */
+function resizeArray<T>(arr: T[], len: number, fill: T): T[] {
+  if (arr.length === len) return arr;
+  if (arr.length < len) return [...arr, ...Array.from({ length: len - arr.length }, () => fill)];
+  return arr.slice(0, len);
 }
 
 export function useRoom(roomId: string, userId: string, userName: string, password?: string): RoomApi {
@@ -149,6 +168,50 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
               const pattern = getCurrentPattern(next);
               const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
               if (track) track.velocities[msg.payload.step] = msg.payload.velocity;
+              next.version = msg.payload.version;
+              return next;
+            });
+            break;
+          case 'note.set':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              // Record in history if this was our action (and not an undo/redo response)
+              if (msg.payload.by === userId && prev && !ignoreNextBroadcastRef.current) {
+                const pattern = getCurrentPattern(prev);
+                const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+                const priorNotes = track?.notes?.[msg.payload.step] ?? [];
+                recordHistory('note.set', prev, msg.payload, [{ step: msg.payload.step, notes: priorNotes }]);
+              }
+              ignoreNextBroadcastRef.current = false;
+              const next = structuredClone(prev);
+              const pattern = getCurrentPattern(next);
+              const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+              if (track && track.kind === 'piano') {
+                applyStepNotes(track, msg.payload.step, msg.payload.notes);
+              }
+              next.version = msg.payload.version;
+              return next;
+            });
+            break;
+          case 'note.set.batch':
+            setRoom((prev) => {
+              if (!prev) return prev;
+              if (msg.payload.by === userId && !ignoreNextBroadcastRef.current) {
+                const pattern = getCurrentPattern(prev);
+                const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+                const prior = msg.payload.changes.map((c: { step: number }) => ({
+                  step: c.step,
+                  notes: track?.notes?.[c.step] ?? [],
+                }));
+                recordHistory('note.set.batch', prev, msg.payload, prior);
+              }
+              ignoreNextBroadcastRef.current = false;
+              const next = structuredClone(prev);
+              const pattern = getCurrentPattern(next);
+              const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+              if (track && track.kind === 'piano') {
+                applyStepNotesBatch(track, msg.payload.changes);
+              }
               next.version = msg.payload.version;
               return next;
             });
@@ -312,6 +375,37 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
     send({ type: 'velocity.set', payload: { trackId, step, velocity } });
   }, [send]);
 
+  const setStepNotes = useCallback((trackId: string, step: number, notes: StepNote[]) => {
+    send({ type: 'note.set', payload: { trackId, step, notes } });
+  }, [send]);
+
+  /**
+   * Commit a whole note layout as ONE batched message. Diffing against the
+   * current list means an edge-resize that only changed one note's length still
+   * sends exactly the steps it touched — no flooding the server (and history)
+   * with unchanged ones.
+   *
+   * Batched rather than one `note.set` per step because a resize can move a
+   * note's start backwards, which clears one step and writes another. Applied
+   * separately those leave the mirrored grid lit over steps no note covers (the
+   * original note appears to survive underneath); applied together the mirror is
+   * recomputed once over the whole affected range.
+   */
+  const setTrackNotes = useCallback((trackId: string, next: StepNote[][]) => {
+    const pattern = roomRef.current ? getCurrentPattern(roomRef.current) : null;
+    const track = pattern?.tracks.find((t) => t.id === trackId);
+    if (!track || track.kind !== 'piano') return;
+    const changes: { step: number; notes: StepNote[] }[] = [];
+    for (let step = 0; step < next.length; step++) {
+      const before = track.notes?.[step] ?? [];
+      const after = next[step]!;
+      if (JSON.stringify(before) === JSON.stringify(after)) continue;
+      changes.push({ step, notes: after });
+    }
+    if (changes.length === 0) return;
+    send({ type: 'note.set.batch', payload: { trackId, changes } });
+  }, [send]);
+
   const setAutomation = useCallback((trackId: string, lane: AutomationLane) => {
     send({ type: 'automation.set', payload: { trackId, lane } });
   }, [send]);
@@ -336,47 +430,6 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
     );
 
     // Update local state (this will trigger re-render).
-    setRoom(prev => prev ? {
-      ...prev,
-      patterns: updatedPatterns,
-      version: prev.version + 1
-    } : null);
-  }, [room, setRoom]);
-
-  const updateMeasureSwing = useCallback((measureIndex: number, swing: number) => {
-    if (!room) return;
-
-    const pattern = getCurrentPattern(room);
-    const currentSwingPerMeasure = pattern.swingPerMeasure ?? new Array(pattern.bars).fill(undefined);
-
-    // Update the specific measure's swing value.
-    const updatedSwingPerMeasure = [...currentSwingPerMeasure];
-    updatedSwingPerMeasure[measureIndex] = swing;
-
-    // Create updated pattern with new swing values.
-    const updatedPattern = { ...pattern, swingPerMeasure: updatedSwingPerMeasure };
-    const updatedPatterns = room.patterns.map(p =>
-      p.id === pattern.id ? updatedPattern : p
-    );
-
-    setRoom(prev => prev ? {
-      ...prev,
-      patterns: updatedPatterns,
-      version: prev.version + 1
-    } : null);
-  }, [room, setRoom]);
-
-  const resetSwingToGlobal = useCallback(() => {
-    if (!room) return;
-
-    const pattern = getCurrentPattern(room);
-
-    // Remove per-measure swing, falling back to global.
-    const updatedPattern = { ...pattern, swingPerMeasure: undefined };
-    const updatedPatterns = room.patterns.map(p =>
-      p.id === pattern.id ? updatedPattern : p
-    );
-
     setRoom(prev => prev ? {
       ...prev,
       patterns: updatedPatterns,
@@ -428,54 +481,64 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
 
       const oldStepsPerBar = pat.stepsPerBar;
       const newTotalSteps = pat.bars * stepsPerBar;
-      const oldTotalSteps = pat.bars * oldStepsPerBar;
 
+      // Mirrors the server's pattern.resize handling exactly — note lengths and
+      // merges included. Keep the two in sync or peers see different patterns.
       for (const track of pat.tracks) {
+        const prevLen = track.steps.length;
         if (stepsPerBar > oldStepsPerBar) {
-          // Upsample: insert empty steps between existing ones.
+          // Upsample: insert empty steps between existing ones, stretching note
+          // lengths by the same ratio so held notes keep their musical span.
           const ratio = stepsPerBar / oldStepsPerBar;
           const newSteps: boolean[] = [];
           const newVels: number[] = [];
+          const newNotes: StepNote[][] = [];
 
-          for (let i = 0; i < oldTotalSteps; i++) {
+          for (let i = 0; i < prevLen; i++) {
             newSteps.push(track.steps[i]!);
             newVels.push(track.velocities[i] ?? 0.8);
-
-            if (i < oldTotalSteps - 1) {
-              for (let j = 1; j < ratio; j++) {
-                newSteps.push(false);
-                newVels.push(0.8);
-              }
+            newNotes.push(resampleNotes(track.notes?.[i] ?? [], ratio));
+            for (let j = 1; j < ratio; j++) {
+              newSteps.push(false);
+              newVels.push(0.8);
+              newNotes.push([]);
             }
           }
 
-          track.steps = newSteps;
-          track.velocities = newVels;
-        } else if (stepsPerBar < oldStepsPerBar) {
+          track.steps = resizeArray(newSteps, newTotalSteps, false);
+          track.velocities = resizeArray(newVels, newTotalSteps, 0.8);
+          if (track.kind === 'piano') track.notes = resizeNotes(newNotes, newTotalSteps);
+        } else {
           // Downsample: a new step is active if any source step in its range was.
           const ratio = oldStepsPerBar / stepsPerBar;
           const newSteps: boolean[] = [];
           const newVels: number[] = [];
+          const newNotes: StepNote[][] = [];
 
           for (let i = 0; i < newTotalSteps; i++) {
             const startIdx = i * ratio;
-            const endIdx = Math.min(startIdx + ratio, oldTotalSteps);
+            const endIdx = Math.min(startIdx + ratio, prevLen);
 
             let isActive = false;
             let totalVel = 0;
             let count = 0;
+            const source: StepNote[][] = [];
             for (let j = startIdx; j < endIdx; j++) {
               if (track.steps[j]) isActive = true;
               totalVel += track.velocities[j] ?? 0.8;
               count++;
+              source.push(track.notes?.[j] ?? []);
             }
 
             newSteps.push(isActive);
             newVels.push(count > 0 ? totalVel / count : 0.8);
+            // Coarser steps are longer, so lengths shrink to match the grid.
+            newNotes.push(mergeNotes(source).map((n) => ({ ...n, len: Math.max(1, Math.round(noteLen(n) / ratio)) })));
           }
 
           track.steps = newSteps;
           track.velocities = newVels;
+          if (track.kind === 'piano') track.notes = resizeNotes(newNotes, newTotalSteps);
         }
       }
 
@@ -545,7 +608,16 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
 
   // --- Undo/Redo -----------------------------------------------------------
 
-  const recordHistory = (type: HistoryEntry['type'], before: RoomState, payload: any) => {
+  /**
+   * `undoNotes` records the prior note list(s) so undo can invert a change. For
+   * note.set it is one entry per touched step — an edge-resize can move several.
+   */
+  const recordHistory = (
+    type: HistoryEntry['type'],
+    before: RoomState,
+    payload: any,
+    undoNotes?: { step: number; notes: StepNote[] }[],
+  ) => {
     // Truncate any redo history beyond current index
     historyRef.current = historyRef.current.slice(0, historyIndexRef.current + 1);
 
@@ -562,6 +634,18 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
         const pattern = getCurrentPattern(after);
         const track = pattern.tracks.find((t) => t.id === payload.trackId);
         if (track) track.velocities[payload.step] = payload.velocity;
+        break;
+      }
+      case 'note.set': {
+        const pattern = getCurrentPattern(after);
+        const track = pattern.tracks.find((t) => t.id === payload.trackId);
+        if (track && track.kind === 'piano') applyStepNotes(track, payload.step, payload.notes);
+        break;
+      }
+      case 'note.set.batch': {
+        const pattern = getCurrentPattern(after);
+        const track = pattern.tracks.find((t) => t.id === payload.trackId);
+        if (track && track.kind === 'piano') applyStepNotesBatch(track, payload.changes);
         break;
       }
       case 'track.add': {
@@ -592,7 +676,7 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
       return; // Already recorded this exact action
     }
 
-    historyRef.current.push({ type, before: structuredClone(before), after: structuredClone(after), payload });
+    historyRef.current.push({ type, before: structuredClone(before), after: structuredClone(after), payload, undoNotes });
     historyIndexRef.current = historyRef.current.length - 1;
 
     // Cap history size
@@ -626,6 +710,12 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
       case 'velocity.set':
         // We don't have the old velocity stored, so we can't perfectly undo this. Skip for now.
         break;
+      case 'note.set':
+      case 'note.set.batch':
+        // Restore every step the change touched, not just the first — and as one
+        // batch, so undoing a resize can't leave the mirror stale either.
+        send({ type: 'note.set.batch', payload: { trackId: entry.payload.trackId, changes: entry.undoNotes ?? [] } });
+        break;
       case 'track.add':
         send({ type: 'track.remove', payload: { trackId: entry.payload.track.id } });
         break;
@@ -633,7 +723,9 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
         // We'd need to store the full track object to re-add it. Skip for now.
         break;
       case 'pattern.resize':
-        send({ type: 'pattern.resize', payload: { bars: getCurrentPattern(entry.before).bars } });
+        // Carry the resolution too, or undoing a 16↔32 switch would leave the
+        // server on the new grid while this client shows the old one.
+        send({ type: 'pattern.resize', payload: { bars: getCurrentPattern(entry.before).bars, stepsPerBar: getCurrentPattern(entry.before).stepsPerBar } });
         break;
       case 'pattern.reordered':
         // Send the original tracks array (before state) to restore order
@@ -665,6 +757,12 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
       case 'velocity.set':
         send({ type: 'velocity.set', payload: entry.payload });
         break;
+      case 'note.set':
+        send({ type: 'note.set', payload: entry.payload });
+        break;
+      case 'note.set.batch':
+        send({ type: 'note.set.batch', payload: entry.payload });
+        break;
       case 'track.add':
         send({ type: 'track.add', payload: { track: entry.payload.track } });
         break;
@@ -672,7 +770,7 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
         send({ type: 'track.remove', payload: { trackId: entry.payload.trackId } });
         break;
       case 'pattern.resize':
-        send({ type: 'pattern.resize', payload: { bars: getCurrentPattern(entry.after).bars } });
+        send({ type: 'pattern.resize', payload: { bars: getCurrentPattern(entry.after).bars, stepsPerBar: getCurrentPattern(entry.after).stepsPerBar } });
         break;
       case 'pattern.reordered':
         // Re-send the reordered tracks array
@@ -681,7 +779,7 @@ export function useRoom(roomId: string, userId: string, userName: string, passwo
     }
   }, [send]);
 
-  return { room, users, status, error, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo };
+  return { room, users, status, error, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setStepNotes, setTrackNotes, setAutomation, updateAutomationSettings, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo };
 }
 
 /** Stable per-tab user id (survives reloads via sessionStorage). */

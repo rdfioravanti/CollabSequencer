@@ -18,11 +18,11 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SongList } from './components/SongList.js';
-import { SwingEditor } from './components/SwingEditor.js';
 import { ChatPanel } from './components/ChatPanel.js';
 import { totalSteps, getCurrentPattern } from '@collab/shared';
 import { SequencerEngine } from './audio/engine.js';
 import { StepGrid } from './components/StepGrid.js';
+import { PianoRoll } from './components/PianoRoll.js';
 import { AutomationEditor } from './components/AutomationEditor.js';
 import { TransportBar } from './components/TransportBar.js';
 import { PresenceBar } from './components/PresenceBar.js';
@@ -56,12 +56,10 @@ export default function App() {
   // Retrieve password from sessionStorage if available (set during room entry)
   const roomPassword = typeof window !== 'undefined' ? sessionStorage.getItem('collab-room-password') ?? undefined : undefined;
 
-  const { room, users, status, error: roomError, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setAutomation, updateAutomationSettings, updateMeasureSwing, resetSwingToGlobal, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
+  const { room, users, status, error: roomError, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setStepNotes, setTrackNotes, setAutomation, updateAutomationSettings, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
     useRoom(roomCode ?? '', userId, userName ?? '', roomPassword);
 
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [swingEditMode, setSwingEditMode] = useState(false);
-  const [selectedMeasureIndex, setSelectedMeasureIndex] = useState<number | null>(null);
 
   // Helper for cycling through tracks with Tab/Shift+Tab
   const cycleTrack = useCallback((direction: number) => {
@@ -104,8 +102,12 @@ export default function App() {
 
   // Derived room state (null-safe so it's fine before the landing gate)
   const pattern = room ? getCurrentPattern(room) : null;
-  const selectedTrack = pattern?.tracks.find((t) => t.id === selectedTrackId) ?? pattern?.tracks[0] ?? null;
+  const selectedTrack = pattern?.tracks.find((t) => t.id === selectedTrackId) ?? null;
   const steps = pattern ? totalSteps(pattern) : 32;
+
+  const handleSelectTrack = useCallback((trackId: string) => {
+    setSelectedTrackId(trackId);
+  }, []);
 
   // Keyboard shortcuts: comprehensive control for power users
   useEffect(() => {
@@ -237,7 +239,6 @@ export default function App() {
             onTogglePlay={() => updateTransport({ playing: !room.transport.playing })}
             onBpmChange={(bpm) => updateTransport({ bpm })}
             onSeek={(position) => updateTransport({ position })}
-            onSwingChange={(swing) => updateTransport({ swing })}
             onModeChange={(mode) => updateTransport({ mode })}
           />
 
@@ -254,13 +255,9 @@ export default function App() {
                 onRemoveTrack={removeTrack}
                 onResizePattern={resizePattern}
                 onUpdateCursor={updateCursor}
-                swingEditMode={swingEditMode}
-                selectedMeasureIndex={selectedMeasureIndex}
-                onSelectMeasure={(idx) => {
-                  setSelectedMeasureIndex(idx);
-                  setSwingEditMode(idx !== null);
-                }}
                 onChangeResolution={changeResolution}
+                activeTrackId={selectedTrack?.id ?? null}
+                onSelectTrack={handleSelectTrack}
               />
             )}
 
@@ -278,22 +275,12 @@ export default function App() {
                 />
               )}
 
-              {room && pattern && (
-                <SwingEditor
-                  pattern={pattern}
-                  selectedMeasureIndex={selectedMeasureIndex}
-                  globalSwing={room.transport.swing ?? 0}
-                  onSwingChange={updateMeasureSwing}
-                  onResetToGlobal={resetSwingToGlobal}
-                />
-              )}
-
               <div className="track-picker">
                 {pattern?.tracks.map((t) => (
                   <button
                     key={t.id}
                     className={t.id === selectedTrack?.id ? 'active' : ''}
-                    onClick={() => setSelectedTrackId(t.id)}
+                    onClick={() => handleSelectTrack(t.id)}
                   >
                     {t.name}
                   </button>
@@ -336,6 +323,18 @@ export default function App() {
               <ChatPanel messages={chatMessages} currentUserId={userId} onSend={sendChat} />
             </aside>
           </main>
+
+          {selectedTrack?.kind === 'piano' && pattern && (
+            <div className="piano-panel">
+              <PianoRoll
+                track={selectedTrack}
+                pattern={pattern}
+                engine={engine}
+                onSetStepNotes={setStepNotes}
+                onSetTrackNotes={setTrackNotes}
+              />
+            </div>
+          )}
 
           <ShareBar engine={engine} onSaveSnapshot={() => saveSnapshot()} snapshotId={snapshotId} />
         </>

@@ -17,11 +17,10 @@ interface TransportBarProps {
   onTogglePlay: () => void;
   onBpmChange: (bpm: number) => void;
   onSeek: (position: number) => void;
-  onSwingChange: (swing: number) => void;
   onModeChange?: (mode: 'loop' | 'song') => void;
 }
 
-export function TransportBar({ transport, engine, onTogglePlay, onBpmChange, onSeek, onSwingChange, onModeChange }: TransportBarProps) {
+export function TransportBar({ transport, engine, onTogglePlay, onBpmChange, onSeek, onModeChange }: TransportBarProps) {
   const [unlocked, setUnlocked] = useState(engine.unlocked);
   const [bpmDraft, setBpmDraft] = useState(String(transport.bpm));
 
@@ -67,17 +66,6 @@ export function TransportBar({ transport, engine, onTogglePlay, onBpmChange, onS
           }}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
         />
-      </label>
-      <label className="swing-label">
-        Swing
-        <input
-          type="range"
-          min={0}
-          max={100}
-          value={Math.round((transport.swing ?? 0) * 100)}
-          onChange={(e) => onSwingChange(Number(e.target.value) / 100)}
-        />
-        <span className="swing-value">{Math.round((transport.swing ?? 0) * 100)}%</span>
       </label>
       <span className="position-display">step {Math.floor(transport.position)}</span>
 

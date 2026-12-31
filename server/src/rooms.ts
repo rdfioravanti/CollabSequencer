@@ -13,7 +13,8 @@
 import { randomUUID } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
 import { migrateRoomState } from './store.js';
-import { getCurrentPattern } from '../../shared/src/model.js';
+import { applyStepNotes, applyStepNotesBatch, getCurrentPattern, MAX_CHORD_SIZE, MAX_NOTE_LEN, mergeNotes, noteLen, resampleNotes, resizeNotes, PIANO_MAX_NOTE, PIANO_MIN_NOTE } from '../../shared/src/model.js';
+import type { StepNote } from '../../shared/src/model.js';
 import type {
   ChatMessage,
   ClientMessage,
@@ -220,6 +221,79 @@ export class RoomManager {
         break;
       }
 
+      case 'note.set': {
+        const pattern = getCurrentPattern(room.state);
+        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
+        if (track.kind !== 'piano') return this.error(conn, 'bad_track_kind', `Track ${track.id} is not a piano track`);
+        const idx = msg.payload.step;
+        if (idx < 0 || idx >= track.steps.length) return this.error(conn, 'bad_step', 'Step out of range');
+        const notes = msg.payload.notes;
+        if (!Array.isArray(notes)) return this.error(conn, 'bad_notes', 'Notes must be an array');
+        if (notes.length > MAX_CHORD_SIZE) return this.error(conn, 'chord_too_large', `Chord exceeds ${MAX_CHORD_SIZE} notes`);
+        for (const n of notes) {
+          if (!Number.isInteger(n.note) || n.note < PIANO_MIN_NOTE || n.note > PIANO_MAX_NOTE) {
+            return this.error(conn, 'bad_note', `Note ${n.note} out of piano range`);
+          }
+          // Absent len = a single step (notes saved before durations existed).
+          if (n.len === undefined) n.len = 1;
+          else if (!Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN) {
+            return this.error(conn, 'bad_note_len', `Note length ${n.len} out of range`);
+          }
+          // Reject rather than clamp: a note hanging off the end would leave the
+          // mirror lit past the last step.
+          if (idx + n.len > track.steps.length) {
+            return this.error(conn, 'bad_note_len', 'Note extends past the pattern');
+          }
+          n.velocity = Math.min(1, Math.max(0, n.velocity));
+        }
+        applyStepNotes(track, idx, notes);
+        room.state.version++;
+        this.scheduleSave(roomId);
+        this.broadcast(roomId, {
+          type: 'note.set',
+          payload: { ...msg.payload, version: room.state.version, by },
+        });
+        break;
+      }
+
+      case 'note.set.batch': {
+        const pattern = getCurrentPattern(room.state);
+        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
+        if (track.kind !== 'piano') return this.error(conn, 'bad_track_kind', `Track ${track.id} is not a piano track`);
+        const changes = msg.payload.changes;
+        if (!Array.isArray(changes) || changes.length === 0) return this.error(conn, 'bad_notes', 'Changes must be a non-empty array');
+        for (const c of changes) {
+          if (!Number.isInteger(c.step) || c.step < 0 || c.step >= track.steps.length) {
+            return this.error(conn, 'bad_step', 'Step out of range');
+          }
+          if (!Array.isArray(c.notes)) return this.error(conn, 'bad_notes', 'Notes must be an array');
+          if (c.notes.length > MAX_CHORD_SIZE) return this.error(conn, 'chord_too_large', `Chord exceeds ${MAX_CHORD_SIZE} notes`);
+          for (const n of c.notes) {
+            if (!Number.isInteger(n.note) || n.note < PIANO_MIN_NOTE || n.note > PIANO_MAX_NOTE) {
+              return this.error(conn, 'bad_note', `Note ${n.note} out of piano range`);
+            }
+            if (n.len === undefined) n.len = 1;
+            else if (!Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN) {
+              return this.error(conn, 'bad_note_len', `Note length ${n.len} out of range`);
+            }
+            if (c.step + n.len > track.steps.length) {
+              return this.error(conn, 'bad_note_len', 'Note extends past the pattern');
+            }
+            n.velocity = Math.min(1, Math.max(0, n.velocity));
+          }
+        }
+        applyStepNotesBatch(track, changes);
+        room.state.version++;
+        this.scheduleSave(roomId);
+        this.broadcast(roomId, {
+          type: 'note.set.batch',
+          payload: { ...msg.payload, version: room.state.version, by },
+        });
+        break;
+      }
+
       case 'automation.set': {
         const pattern = getCurrentPattern(room.state);
         const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
@@ -245,7 +319,6 @@ export class RoomManager {
           t.position = msg.payload.position;
           t.anchoredAt = Date.now(); // re-anchor so peers resync their clocks
         }
-        if (msg.payload.swing !== undefined) t.swing = Math.max(0, Math.min(1, msg.payload.swing));
         if (msg.payload.mode !== undefined) t.mode = msg.payload.mode;
         if (msg.payload.currentPatternIndex !== undefined) t.currentPatternIndex = msg.payload.currentPatternIndex;
         room.state.version++;
@@ -279,6 +352,10 @@ export class RoomManager {
         if (track.steps.length !== expectedSteps) {
           track.steps = resizeArray(track.steps, expectedSteps, false);
           track.velocities = resizeArray(track.velocities, expectedSteps, 0.8);
+        }
+        // Pitched tracks: initialize/resize the notes array alongside steps.
+        if (track.kind === 'piano') {
+          track.notes = resizeArray(track.notes ?? [], expectedSteps, []);
         }
         // Avoid id collisions.
         if (pattern.tracks.some((t) => t.id === track.id)) {
@@ -315,48 +392,64 @@ export class RoomManager {
         pattern.stepsPerBar = stepsPerBar;
         const newLen = bars * stepsPerBar;
         for (const track of pattern.tracks) {
-          if (stepsPerBar !== oldStepsPerBar) {
-            // Resolution change: stretch or decimate step arrays so existing
-            // placements land on the same musical positions.
-            const prevLen = track.steps.length;
-            if (stepsPerBar > oldStepsPerBar) {
-              // Upsample: insert empty steps between existing ones (ratio is a power of two here).
-              const ratio = stepsPerBar / oldStepsPerBar;
-              const newSteps: boolean[] = [];
-              const newVels: number[] = [];
-              for (let i = 0; i < prevLen; i++) {
-                newSteps.push(track.steps[i]!);
-                newVels.push(track.velocities[i] ?? 0.8);
-                for (let j = 1; j < ratio; j++) {
-                  newSteps.push(false);
-                  newVels.push(0.8);
-                }
+          const prevLen = track.steps.length;
+          if (stepsPerBar !== oldStepsPerBar && stepsPerBar > oldStepsPerBar) {
+            // Upsample: insert empty steps between existing ones so placements
+            // land on the same musical positions. Note lengths stretch by the
+            // same ratio, so a held note keeps covering the same span.
+            const ratio = stepsPerBar / oldStepsPerBar;
+            const newSteps: boolean[] = [];
+            const newVels: number[] = [];
+            const newNotes: StepNote[][] = [];
+            for (let i = 0; i < prevLen; i++) {
+              newSteps.push(track.steps[i]!);
+              newVels.push(track.velocities[i] ?? 0.8);
+              newNotes.push(resampleNotes(track.notes?.[i] ?? [], ratio));
+              for (let j = 1; j < ratio; j++) {
+                newSteps.push(false);
+                newVels.push(0.8);
+                newNotes.push([]);
               }
-              track.steps = resizeArray(newSteps, newLen, false);
-              track.velocities = resizeArray(newVels, newLen, 0.8);
-            } else {
-              // Downsample: a new step is active if any source step in its range was.
-              const ratio = oldStepsPerBar / stepsPerBar;
-              const newSteps: boolean[] = [];
-              const newVels: number[] = [];
-              for (let i = 0; i < newLen; i++) {
-                let isActive = false;
-                let totalVel = 0;
-                let count = 0;
-                for (let j = i * ratio; j < Math.min((i + 1) * ratio, prevLen); j++) {
-                  if (track.steps[j]) isActive = true;
-                  totalVel += track.velocities[j] ?? 0.8;
-                  count++;
-                }
-                newSteps.push(isActive);
-                newVels.push(count > 0 ? totalVel / count : 0.8);
+            }
+            track.steps = resizeArray(newSteps, newLen, false);
+            track.velocities = resizeArray(newVels, newLen, 0.8);
+            if (track.kind === 'piano') {
+              track.notes = resizeNotes(newNotes, newLen);
+            }
+          } else if (stepsPerBar !== oldStepsPerBar) {
+            // Downsample: a new step is active if any source step in its range was.
+            const ratio = oldStepsPerBar / stepsPerBar;
+            const newSteps: boolean[] = [];
+            const newVels: number[] = [];
+            const newNotes: StepNote[][] = [];
+            for (let i = 0; i < newLen; i++) {
+              let isActive = false;
+              let totalVel = 0;
+              let count = 0;
+              const source: StepNote[][] = [];
+              for (let j = i * ratio; j < Math.min((i + 1) * ratio, prevLen); j++) {
+                if (track.steps[j]) isActive = true;
+                totalVel += track.velocities[j] ?? 0.8;
+                count++;
+                source.push(track.notes?.[j] ?? []);
               }
-              track.steps = newSteps;
-              track.velocities = newVels;
+              newSteps.push(isActive);
+              newVels.push(count > 0 ? totalVel / count : 0.8);
+              // Coarser steps are longer, so lengths shrink to match the grid.
+              newNotes.push(mergeNotes(source).map((n) => ({ ...n, len: Math.max(1, Math.round(noteLen(n) / ratio)) })));
+            }
+            track.steps = newSteps;
+            track.velocities = newVels;
+            if (track.kind === 'piano') {
+              track.notes = resizeNotes(newNotes, newLen);
             }
           } else {
+            // Bars-only change: truncate or pad, clipping notes that hang off the end.
             track.steps = resizeArray(track.steps, newLen, false);
             track.velocities = resizeArray(track.velocities, newLen, 0.8);
+            if (track.kind === 'piano') {
+              track.notes = resizeNotes(track.notes ?? [], newLen);
+            }
           }
           // Clamp automation points to the new length.
           for (const lane of track.automation) {

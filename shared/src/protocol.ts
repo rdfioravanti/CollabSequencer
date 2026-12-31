@@ -5,7 +5,7 @@
  * easy to audit and keeps client/server from drifting apart.
  */
 
-import type { AutomationLane, Pattern, PresenceUser, RoomState, Track, TransportState } from './model.js';
+import type { AutomationLane, Pattern, PresenceUser, RoomState, StepNote, Track, TransportState } from './model.js';
 
 /** Message envelope: every frame carries a type and an optional correlation id. */
 export interface Envelope<T extends string, P> {
@@ -49,6 +49,28 @@ export interface VelocitySetPayload {
   velocity: number; // 0..1
 }
 
+/** Replace the full note list at one step of a pitched track. Empty array = remove all notes. */
+export interface NoteSetPayload {
+  trackId: string;
+  step: number;
+  notes: StepNote[];
+}
+
+/**
+ * Replace several steps' note lists in one message.
+ *
+ * A single edge-resize can move a note's start backwards, which means clearing
+ * the old start step and writing a new one. Sent as two separate `note.set`s
+ * those apply in an order that leaves the mirrored grid lit over steps no note
+ * covers — the original note appears to survive underneath the resized one. One
+ * message applies them together and recomputes the mirror once, so ordering can't
+ * matter.
+ */
+export interface NoteSetBatchPayload {
+  trackId: string;
+  changes: { step: number; notes: StepNote[] }[];
+}
+
 /** Replace an entire automation lane (points array) for a track/param. */
 export interface AutomationSetPayload {
   trackId: string;
@@ -61,8 +83,6 @@ export interface TransportUpdatePayload {
   bpm?: number;
   /** Absolute step position to seek to (also restarts alignment). */
   position?: number;
-  /** Swing amount 0–1 for groove feel. */
-  swing?: number;
   /** Playback mode: 'loop' or 'song'. */
   mode?: 'loop' | 'song';
   /** Index in songOrder (song mode only). */
@@ -150,6 +170,8 @@ export type ClientMessage =
   | Envelope<'chat.send', ChatSendPayload>
   | Envelope<'step.toggle', StepTogglePayload>
   | Envelope<'velocity.set', VelocitySetPayload>
+  | Envelope<'note.set', NoteSetPayload>
+  | Envelope<'note.set.batch', NoteSetBatchPayload>
   | Envelope<'automation.set', AutomationSetPayload>
   | Envelope<'transport.update', TransportUpdatePayload>
   | Envelope<'track.meta', TrackMetaPayload>
@@ -203,6 +225,16 @@ export interface StepToggleEvent extends StepTogglePayload {
 }
 
 export interface VelocitySetEvent extends VelocitySetPayload {
+  version: number;
+  by: string;
+}
+
+export interface NoteSetEvent extends NoteSetPayload {
+  version: number;
+  by: string;
+}
+
+export interface NoteSetBatchEvent extends NoteSetBatchPayload {
   version: number;
   by: string;
 }
@@ -280,6 +312,8 @@ export type ServerMessage =
   | Envelope<'chat', ChatEvent>
   | Envelope<'step.toggle', StepToggleEvent>
   | Envelope<'velocity.set', VelocitySetEvent>
+  | Envelope<'note.set', NoteSetEvent>
+  | Envelope<'note.set.batch', NoteSetBatchEvent>
   | Envelope<'automation.set', AutomationSetEvent>
   | Envelope<'transport.update', TransportUpdateEvent>
   | Envelope<'track.meta', TrackMetaEvent>

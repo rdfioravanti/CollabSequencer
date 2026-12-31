@@ -17,9 +17,10 @@
  */
 
 import type { Pattern, Track, TransportState } from '@collab/shared';
-import { sampleAutomation, totalSteps } from '@collab/shared';
+import { getStepNotes, noteLen, sampleAutomation, totalSteps } from '@collab/shared';
 import { SynthVoice } from './voices.js';
 import { DrumKit } from './drums.js';
+import { PianoVoice } from './piano.js';
 
 export interface EngineEvents {
   /** Fired on the scheduler's UI clock — safe to setState from here. */
@@ -33,6 +34,7 @@ export class SequencerEngine {
   readonly ctx: AudioContext;
   private master: GainNode;
   private voices = new Map<string, SynthVoice>(); // trackId -> voice instance
+  private pianos = new Map<string, PianoVoice>(); // trackId -> piano voice instance
   private drums: DrumKit;
 
   private pattern: Pattern | null = null;
@@ -107,6 +109,17 @@ export class SequencerEngine {
       if (track.kind === 'synth' && !this.voices.has(track.id)) {
         this.voices.set(track.id, new SynthVoice(this.ctx, this.master, track.voice));
       }
+      if (track.kind === 'piano' && !this.pianos.has(track.id)) {
+        this.pianos.set(track.id, new PianoVoice(this.ctx, this.master));
+      }
+    }
+    // Dispose piano voices whose tracks are gone or no longer piano.
+    for (const [id, piano] of this.pianos) {
+      const track = pattern.tracks.find((t) => t.id === id);
+      if (!track || track.kind !== 'piano') {
+        piano.dispose();
+        this.pianos.delete(id);
+      }
     }
   }
 
@@ -174,29 +187,13 @@ export class SequencerEngine {
     while (this.nextStepTime < this.ctx.currentTime + this.scheduleAheadSec) {
       const stepIndex = ((this.nextStepIndex % steps) + steps) % steps;
 
-      // Determine which measure we're in and get the appropriate swing value.
-      const measureIndex = Math.floor(stepIndex / this.pattern.stepsPerBar);
-      let swing = this.transport.swing ?? 0;
-
-      // Use per-measure swing if available, otherwise fall back to global.
-      if (this.pattern.swingPerMeasure && measureIndex < this.pattern.swingPerMeasure.length) {
-        swing = this.pattern.swingPerMeasure[measureIndex]!;
-      }
-
-      // Apply swing: delay odd-numbered steps for groove feel.
-      let scheduleTime = this.nextStepTime;
-      if (stepIndex % 2 === 1 && swing > 0) {
-        scheduleTime += swing * secPerStep;
-      }
-
-      this.scheduleStep(stepIndex, scheduleTime);
+      this.scheduleStep(stepIndex, this.nextStepTime);
       this.nextStepIndex++;
       this.nextStepTime += secPerStep;
     }
 
     // Emit the playhead for UI highlight — quantized to the *audible* step so
-    // the visual never runs ahead of what you hear. Note: playhead moves at steady
-    // rate (no swing); only audio scheduling is affected by swing.
+    // the visual never runs ahead of what you hear.
     const audibleStep = Math.floor(this.currentStep());
     this.emit('playhead', { step: ((audibleStep % steps) + steps) % steps, time: this.ctx.currentTime });
   }
@@ -204,6 +201,9 @@ export class SequencerEngine {
   /** Schedule all active tracks for one grid step at an exact AudioContext time. */
   private scheduleStep(step: number, time: number): void {
     const pattern = this.pattern!;
+    // Same per-step duration the scheduler clock advances by — notes hold for
+    // (len - 1) of these past their start step.
+    const secPerStep = 60 / this.transport.bpm / (pattern.stepsPerBar / 4);
     for (const track of pattern.tracks) {
       if (track.muted || !track.steps[step]) continue;
       const velocity = track.velocities[step] ?? 0.8;
@@ -211,7 +211,18 @@ export class SequencerEngine {
       // Sample automation lanes at this step for live parameter modulation.
       const params = this.sampleParams(track, step);
 
-      if (track.kind === 'drum') {
+      if (track.kind === 'piano') {
+        // Only notes that *start* here. A note spanning four steps must fire once,
+        // not on every step it covers — the mirror lights all of them for the UI.
+        const notes = getStepNotes(track, step);
+        if (notes.length === 0) continue;
+        const piano = this.pianos.get(track.id);
+        for (const n of notes) {
+          // Hold past this step's boundary so the note rings for its full length.
+          const holdSec = (noteLen(n) - 1) * secPerStep;
+          piano?.trigger(n.note, time, n.velocity * track.volume, params, holdSec);
+        }
+      } else if (track.kind === 'drum') {
         this.drums.trigger(track.note, time, velocity * track.volume, params);
       } else {
         const voice = this.voices.get(track.id);
@@ -251,9 +262,13 @@ export class SequencerEngine {
     // Re-instantiate voices against the offline context (they hold ctx refs).
     const offlineDrums = new DrumKit(off, master);
     const offlineVoices = new Map<string, SynthVoice>();
+    const offlinePianos = new Map<string, PianoVoice>();
     for (const track of pattern.tracks) {
       if (track.kind === 'synth') {
         offlineVoices.set(track.id, new SynthVoice(off, master, track.voice));
+      }
+      if (track.kind === 'piano') {
+        offlinePianos.set(track.id, new PianoVoice(off, master));
       }
     }
 
@@ -266,7 +281,16 @@ export class SequencerEngine {
         for (const lane of track.automation) {
           if (lane.points.length > 0) params[lane.param] = sampleAutomation(lane, step);
         }
-        if (track.kind === 'drum') {
+        if (track.kind === 'piano') {
+          // Note *starts* only — see scheduleStep() for why this matters.
+          const notes = getStepNotes(track, step);
+          if (notes.length === 0) continue;
+          const piano = offlinePianos.get(track.id);
+          for (const n of notes) {
+            const holdSec = (noteLen(n) - 1) * secPerStep;
+            piano?.trigger(n.note, time, n.velocity * track.volume, params, holdSec);
+          }
+        } else if (track.kind === 'drum') {
           offlineDrums.trigger(track.note, time, velocity * track.volume, params);
         } else {
           offlineVoices.get(track.id)?.trigger(track.note, time, velocity * track.volume, params);
@@ -278,9 +302,25 @@ export class SequencerEngine {
     return audioBufferToWav(rendered);
   }
 
+  /** Preview a note immediately (for piano roll clicks outside the scheduler). */
+  previewNote(trackId: string, note: number, velocity = 0.8, steps = 1): void {
+    const track = this.pattern?.tracks.find((t) => t.id === trackId);
+    if (!track || track.kind !== 'piano') return;
+    let piano = this.pianos.get(trackId);
+    if (!piano) {
+      piano = new PianoVoice(this.ctx, this.master);
+      this.pianos.set(trackId, piano);
+    }
+    // Preview at the note's real length so a long note sounds like itself.
+    const secPerStep = 60 / this.transport.bpm / ((this.pattern?.stepsPerBar ?? 16) / 4);
+    const holdSec = (Math.max(1, steps) - 1) * secPerStep;
+    piano.trigger(note, this.ctx.currentTime + 0.01, velocity * track.volume, {}, holdSec);
+  }
+
   dispose(): void {
     this.stopScheduler();
     for (const voice of this.voices.values()) voice.dispose();
+    for (const piano of this.pianos.values()) piano.dispose();
     void this.ctx.close();
   }
 }

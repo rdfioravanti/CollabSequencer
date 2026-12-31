@@ -138,25 +138,6 @@ body {
   padding: 4px 6px;
 }
 
-.swing-label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-dim);
-  font-size: 12px;
-}
-
-.swing-label input[type="range"] {
-  width: 80px;
-  accent-color: var(--accent);
-}
-
-.swing-value {
-  min-width: 32px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
 .position-display {
   margin-left: auto;
   color: var(--text-dim);
@@ -262,6 +243,191 @@ body {
   flex-direction: column;
   min-width: 0;
   flex: 1;
+}
+
+/* Active track gets an accent outline on its label box. */
+/* .track-group is display:contents, so style the label box itself. */
+.track-group.active .track-label {
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+}
+
+/* ---- Piano panel (piano roll editor for pitched instruments) ---- */
+
+.piano-panel {
+  display: flex;
+  flex: 0 0 45vh; /* bottom half-ish of the screen */
+  min-height: 260px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.piano-roll {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  user-select: none;
+  touch-action: none;
+}
+
+/* Left strip: compact vertical keyboard, C8 (top) → A0 (bottom). The outer
+   viewport clips; the inner strip is translated in lockstep with the grid's
+   vertical scroll (see PianoRoll.tsx). */
+.piano-roll-keys-viewport {
+  flex: 0 0 56px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px 0 0 6px;
+  background: var(--panel-2);
+}
+
+.piano-roll-keys {
+  position: relative;
+  will-change: transform;
+}
+
+.piano-roll-key {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 4px;
+}
+
+.piano-roll-key.white {
+  background: #e8e8ec;
+  border-bottom: 1px solid var(--border);
+  box-sizing: border-box;
+}
+
+.piano-roll-key.black {
+  background: #17171d;
+  border-bottom: 1px solid #000;
+  box-sizing: border-box;
+}
+
+.piano-roll-key-label {
+  font-size: 8px;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+/* Right side: scrollable step columns (both axes — vertical scroll is driven
+   by the keys strip and kept in sync with it). */
+.piano-roll-scroll {
+  flex: 1;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-left: none;
+  border-radius: 0 6px 6px 0;
+  background: var(--panel-2);
+}
+
+.piano-roll-grid {
+  min-width: 100%;
+}
+
+/* Beat lines every 4 steps for orientation. */
+.piano-roll-beatline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--beat-line);
+  pointer-events: none;
+}
+
+/* One column per step; the cells inside are the paint surface. */
+.piano-roll-col {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+.piano-roll-cell {
+  border-bottom: 1px solid transparent;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.piano-roll-cell.white {
+  border-bottom-color: var(--border);
+}
+
+/* Black-key rows get a faint tint so the pitch grid reads like a keyboard. */
+.piano-roll-cell.black {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.piano-roll-col.beat .piano-roll-cell {
+  border-left: 1px solid var(--beat-line);
+}
+
+/* Placed notes. */
+.piano-roll-note {
+  position: absolute;
+  background: var(--accent);
+  border: 1px solid #0b1220;
+  border-radius: 2px;
+  box-sizing: border-box;
+  pointer-events: none; /* clicks fall through to the cell underneath */
+  z-index: 1;
+}
+
+.piano-roll-note.black {
+  background: var(--accent-2);
+}
+
+/* While an edge-resize drag is running, the dragged note gets a brighter fill
+   and a ring so it reads as "selected" against the rest of the roll. */
+.piano-roll-note.resizing {
+  filter: brightness(1.25);
+  box-shadow: 0 0 0 1px var(--text-dim);
+}
+
+/* Edge handles — the only interactive part of a note. The body stays
+   pointer-events:none so clicks fall through to the paint cells underneath;
+   these two strips opt back in and own the resize drag. z-index 3 puts them
+   above the playhead (2) so they stay grabbable while it passes over. */
+.piano-roll-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  pointer-events: auto;
+  cursor: ew-resize;
+  z-index: 3;
+}
+
+.piano-roll-handle.left {
+  left: 0;
+  border-left: 2px solid rgba(255, 255, 255, 0.55);
+  border-radius: 2px 0 0 2px;
+}
+
+.piano-roll-handle.right {
+  right: 0;
+  border-right: 2px solid rgba(255, 255, 255, 0.55);
+  border-radius: 0 2px 2px 0;
+}
+
+/* Playback position line. */
+.piano-roll-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  /* Width is set inline (one column wide); moved via translateX in px. */
+  background: rgba(255, 80, 80, 0.15);
+  border-left: 1px solid rgba(255, 80, 80, 0.7);
+  pointer-events: none;
+  z-index: 2;
 }
 
 .track-label.header {
@@ -463,92 +629,6 @@ body {
 
 .mode-label select {
   min-width: 80px;
-}
-
-/* Swing Editor styles */
-.swing-editor {
-  padding: 12px;
-  background: var(--panel);
-  border-radius: 8px;
-  margin-top: 12px;
-}
-
-.swing-editor-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 12px;
-}
-
-.swing-editor-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.btn-reset-swing {
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  border-radius: 4px;
-  padding: 4px 8px;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.btn-reset-swing:hover {
-  background: var(--border);
-  color: var(--text);
-}
-
-.swing-measures-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.swing-measure-row {
-  display: grid;
-  grid-template-columns: 80px 1fr 60px;
-  align-items: center;
-  gap: 8px;
-  padding: 6px;
-  border-radius: 4px;
-  transition: background 0.2s;
-}
-
-.swing-measure-row.custom {
-  background: rgba(96, 165, 250, 0.1);
-}
-
-.swing-measure-label {
-  font-size: 12px;
-  color: var(--text-dim);
-  white-space: nowrap;
-}
-
-.swing-measure-slider {
-  width: 100%;
-  cursor: pointer;
-}
-
-.swing-measure-value {
-  font-size: 11px;
-  color: var(--text);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.custom-badge {
-  color: var(--accent);
-  margin-left: 2px;
-}
-
-.swing-editor-hint {
-  margin-top: 12px;
-  font-size: 11px;
-  color: var(--text-dim);
-  font-style: italic;
 }
 
 .automation-canvas {
@@ -947,18 +1027,6 @@ body {
   color: #fff;
 }
 
-/* Measure highlight overlay for swing edit mode */
-.measure-highlight {
-  position: absolute;
-  top: 30px;
-  bottom: 10px;
-  background: rgba(96, 165, 250, 0.08);
-  border-left: 2px solid var(--accent);
-  border-right: 2px solid var(--accent);
-  pointer-events: none;
-  z-index: 3;
-}
-
 /* Resolution selector */
 .resolution-control {
   display: flex;
@@ -1276,10 +1344,6 @@ body {
     gap: 6px;
   }
 
-  .swing-label input[type="range"] {
-    width: 60px;
-  }
-
   .app-main {
     flex-direction: column; /* grid on top, side panel below */
   }
@@ -1295,6 +1359,15 @@ body {
 
   .share-bar {
     flex-wrap: wrap;
+  }
+
+  .piano-panel {
+    flex-basis: auto;
+    height: 50vh; /* roll gets a comfortable fixed height on phones */
+  }
+
+  .piano-keyboard {
+    flex: 1 1 60%;
   }
 
   .landing-card {

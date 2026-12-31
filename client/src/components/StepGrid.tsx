@@ -40,16 +40,17 @@ interface StepGridProps {
   onRemoveTrack: (trackId: string) => void;
   onResizePattern: (bars: number) => void;
   onUpdateCursor: (trackId: string | null, step: number | null) => void;
-  swingEditMode?: boolean;
-  selectedMeasureIndex?: number | null;
-  onSelectMeasure?: (measureIndex: number | null) => void;
   onChangeResolution?: (stepsPerBar: number) => void;
+  /** Currently active track (for highlighting). */
+  activeTrackId?: string | null;
+  /** Called when a track is activated (cell click or label click). */
+  onSelectTrack?: (trackId: string) => void;
 }
 
-export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, onSetVelocity, onAddTrack, onRemoveTrack, onResizePattern, onUpdateCursor, swingEditMode = false, selectedMeasureIndex = null, onSelectMeasure, onChangeResolution }: StepGridProps) {
+export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, onSetVelocity, onAddTrack, onRemoveTrack, onResizePattern, onUpdateCursor, onChangeResolution, activeTrackId = null, onSelectTrack }: StepGridProps) {
   const steps = totalSteps(pattern);
   const [showAddMenu, setShowAddMenu] = useState(false);
-  const [activeCategory, setActiveCategory] = useState<'synth' | 'drum' | null>(null);
+  const [activeCategory, setActiveCategory] = useState<'synth' | 'drum' | 'piano' | null>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
 
@@ -97,20 +98,22 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
     // Only left-click / touch starts selection drag.
     if (e.button !== 0 && e.pointerType === 'mouse') return;
 
-    // In swing edit mode, clicking selects the measure instead of toggling steps.
-    if (swingEditMode && onSelectMeasure) {
-      const measureIndex = Math.floor(step / pattern.stepsPerBar);
-      onSelectMeasure(measureIndex);
-      e.preventDefault();
+    // Piano tracks are edited in the bottom piano roll, not here — a cell click
+    // only activates the track.
+    const track = pattern.tracks.find((t) => t.id === trackId);
+    if (track?.kind === 'piano') {
+      onSelectTrack?.(trackId);
       return;
     }
+
+    if (onSelectTrack) onSelectTrack(trackId);
 
     isDragging.current = true;
     dragAnchor.current = step;
     dragTrackId.current = trackId;
     setSelection(normalizeSelection(trackId, step, step));
     e.preventDefault(); // prevent text selection during drag
-  }, [swingEditMode, onSelectMeasure, pattern.stepsPerBar]);
+  }, [pattern.tracks, onSelectTrack]);
 
   const handleCellPointerEnter = useCallback((trackId: string, step: number) => {
     // Send cursor position to server (for remote users to see).
@@ -127,7 +130,7 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
     return () => window.removeEventListener('pointerup', onUp);
   }, []);
 
-  // --- Zoom (scroll wheel) -------------------------------------------------
+  // --- Pan / zoom (scroll wheel) -------------------------------------------
   const gridRef = useRef<HTMLDivElement>(null);
 
   // Attach a native non-passive wheel listener so preventDefault() works.
@@ -146,14 +149,18 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
         return; // Let normal vertical scroll happen over labels.
       }
 
-      // Zoom factor: scroll up = zoom in (wider steps), scroll down = zoom out.
+      // Plain wheel: pan horizontally through the pattern (matches the piano roll).
+      if (!e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        grid.scrollLeft += e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        return;
+      }
+
+      // Ctrl/Cmd+wheel: zoom horizontally, anchored at the cursor.
+      e.preventDefault();
       const delta = e.deltaY > 0 ? -2 : 2;
       const newWidth = Math.max(16, Math.min(80, stepWidth + delta));
       if (newWidth === stepWidth) return;
-
-      // At this point we know we're zooming — block the browser's default
-      // scroll so the page doesn't move vertically at the same time.
-      e.preventDefault();
 
       const gap = 3;
       const labelWidth = 140;
@@ -250,7 +257,7 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
 
   return (
     <div className="step-grid-wrapper">
-      {/* Toolbar: add track + bar count + copy/paste + swing edit toggle */}
+      {/* Toolbar: add track + bar count + copy/paste */}
       <div className="grid-toolbar">
         <div className="toolbar-group">
           <button className="toolbar-btn" onClick={() => { setShowAddMenu((v) => !v); setActiveCategory(null); }}>
@@ -272,7 +279,22 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
                 >
                   Drums →
                 </button>
+                <button
+                  className={`menu-item ${activeCategory === 'piano' ? 'active' : ''}`}
+                  onClick={() => setActiveCategory('piano')}
+                >
+                  Piano →
+                </button>
               </div>
+
+              {activeCategory === 'piano' && (
+                <div className="menu-column submenu">
+                  <div className="menu-section">Pitched Instruments</div>
+                  <button className="menu-item" onClick={() => { onAddTrack(createTrack('piano', { bars: pattern.bars, stepsPerBar: pattern.stepsPerBar })); setShowAddMenu(false); }}>
+                    Piano
+                  </button>
+                </div>
+              )}
 
               {activeCategory === 'synth' && (
                 <div className="menu-column submenu">
@@ -327,18 +349,6 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
           </label>
         </div>
 
-        {onSelectMeasure && (
-          <div className="toolbar-group">
-            <button
-              className={`toolbar-btn ${swingEditMode ? 'active' : ''}`}
-              onClick={() => onSelectMeasure(swingEditMode ? null : 0)}
-              title="Toggle swing edit mode — click steps to select measures"
-            >
-              Swing Edit
-            </button>
-          </div>
-        )}
-
         {onChangeResolution && (
           <div className="toolbar-group">
             <label className="resolution-control">
@@ -389,21 +399,8 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
           })}
         </div>
 
-        {/* Measure highlight overlay when in swing edit mode */}
-        {swingEditMode && selectedMeasureIndex !== null && (
-          <div
-            className="measure-highlight"
-            style={{
-              // 10px grid padding + 140px label column (absolutely positioned
-              // children are placed relative to the padding box).
-              left: `${10 + 140 + selectedMeasureIndex * pattern.stepsPerBar * (stepWidth + 3)}px`,
-              width: `${pattern.stepsPerBar * (stepWidth + 3)}px`
-            }}
-          />
-        )}
-
         {pattern.tracks.map((track) => (
-          <div key={track.id} className="track-group">
+          <div key={track.id} className={`track-group ${track.id === activeTrackId ? 'active' : ''}`}>
             <TrackRow
               track={track}
               steps={steps}
@@ -414,6 +411,7 @@ export function StepGrid({ pattern, engine, users, currentUserId, onToggleStep, 
               onCellPointerDown={handleCellPointerDown}
               onCellPointerEnter={handleCellPointerEnter}
               isSelected={isSelected}
+              onSelectTrack={onSelectTrack}
             />
             <VelocityLane
               track={track}
@@ -457,6 +455,7 @@ const TrackRow = memo(function TrackRow({
   onCellPointerDown,
   onCellPointerEnter,
   isSelected,
+  onSelectTrack,
 }: {
   track: Track;
   steps: number;
@@ -467,13 +466,21 @@ const TrackRow = memo(function TrackRow({
   onCellPointerDown: (trackId: string, step: number, e: React.PointerEvent) => void;
   onCellPointerEnter: (trackId: string, step: number) => void;
   isSelected: (trackId: string, step: number) => boolean;
+  onSelectTrack?: (trackId: string) => void;
 }) {
+  // Piano tracks are view-only here; notes are placed in the piano roll panel.
+  const readOnly = track.kind === 'piano';
   return (
     <div className="grid-row" style={{ gridTemplateColumns: `140px repeat(${steps}, ${stepWidth}px)` }}>
       <div className="track-label">
-        <div className="track-label-info">
+        <div
+          className="track-label-info"
+          onClick={() => onSelectTrack?.(track.id)}
+          style={{ cursor: 'pointer' }}
+          title="Activate this track"
+        >
           <span className="track-name">{track.name}</span>
-          <span className="track-voice">{track.kind === 'synth' ? track.voice : 'drum'}</span>
+          <span className="track-voice">{track.kind === 'synth' ? track.voice : track.kind === 'piano' ? 'piano' : 'drum'}</span>
         </div>
         <button
           className="track-delete"
@@ -489,8 +496,8 @@ const TrackRow = memo(function TrackRow({
           key={i}
           active={!!track.steps[i]}
           beat={i % stepsPerBeat === 0}
-          selected={isSelected(track.id, i)}
-          onClick={() => onToggleStep(track.id, i)}
+          selected={!readOnly && isSelected(track.id, i)}
+          onClick={readOnly ? undefined : () => onToggleStep(track.id, i)}
           onPointerDown={(e) => onCellPointerDown(track.id, i, e)}
           onPointerEnter={() => onCellPointerEnter(track.id, i)}
           aria-label={`${track.name} step ${i + 1}`}
@@ -511,7 +518,7 @@ const StepCell = memo(function StepCell({
   active: boolean;
   beat: boolean;
   selected: boolean;
-  onClick: () => void;
+  onClick?: () => void;
   onPointerDown: (e: React.PointerEvent) => void;
   onPointerEnter: () => void;
 }) {
@@ -598,17 +605,21 @@ const VelocityLane = memo(function VelocityLane({
   const laneRef = useRef<HTMLDivElement>(null);
   const isDragging = useRef(false);
 
+  // Piano velocities are mirrored from the notes in the piano roll — view only.
+  const readOnly = track.kind === 'piano';
+
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
+    if (readOnly) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     isDragging.current = true;
     e.preventDefault();
     updateVelocityFromPointer(e);
-  }, []);
+  }, [readOnly]);
 
   const handlePointerMove = useCallback((e: React.PointerEvent) => {
-    if (!isDragging.current) return;
+    if (readOnly || !isDragging.current) return;
     updateVelocityFromPointer(e);
-  }, []);
+  }, [readOnly]);
 
   useEffect(() => {
     const onUp = () => { isDragging.current = false; };
