@@ -16,11 +16,45 @@
  *    then the context is suspended and nothing plays.
  */
 
-import type { Pattern, Track, TransportState } from '@collab/shared';
-import { getStepNotes, noteLen, sampleAutomation, totalSteps } from '@collab/shared';
+import type { Note, NoteIndex, Pattern, Track, TransportState } from '@collab/shared';
+import { buildNoteIndex, notesStartingAt, sampleAutomation, totalSteps } from '@collab/shared';
 import { SynthVoice } from './voices.js';
 import { DrumKit } from './drums.js';
 import { PianoVoice } from './piano.js';
+import { createEffectInstance, type EffectInstance } from './fx.js';
+
+/**
+ * One track's output bus: every voice on the track connects to `input`, which
+ * feeds into an ordered chain of effect instances. Each effect processes the
+ * signal and passes it to the next; the last effect (or the input, if no effects)
+ * connects to master. Per-track (rather than one shared fx bus) is what makes
+ * "reverb on just this track" possible — the whole point of the feature.
+ */
+interface TrackBus {
+  input: GainNode;
+  effects: EffectInstance[];
+  masterConnected: boolean;
+}
+
+/**
+ * Generate a reverb impulse response procedurally: white noise shaped by an
+ * exponential decay envelope, with the first few ms muted so the direct sound
+ * arrives before the tail. No sample files needed — same philosophy as the
+ * synthesized drums and piano. Stereo (two independent noise channels) for width.
+ */
+function makeImpulseResponse(ctx: BaseAudioContext, decaySec: number): AudioBuffer {
+  const length = Math.max(1, Math.floor(ctx.sampleRate * decaySec));
+  const buf = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buf.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      // Exponential decay: amplitude falls to ~0.001 at the end of the window.
+      const envelope = Math.pow(1 - i / length, 2.5);
+      data[i] = (Math.random() * 2 - 1) * envelope;
+    }
+  }
+  return buf;
+}
 
 export interface EngineEvents {
   /** Fired on the scheduler's UI clock — safe to setState from here. */
@@ -36,8 +70,18 @@ export class SequencerEngine {
   private voices = new Map<string, SynthVoice>(); // trackId -> voice instance
   private pianos = new Map<string, PianoVoice>(); // trackId -> piano voice instance
   private drums: DrumKit;
+  /** trackId -> output bus (input + effect chain). Created lazily per track. */
+  private buses = new Map<string, TrackBus>();
 
   private pattern: Pattern | null = null;
+  /**
+   * Per-track "which notes start here" lookup, rebuilt whenever the pattern is
+   * pushed in. `scheduleStep` runs inside a lookahead loop and asks that question
+   * once per grid step, so it must be O(1) — scanning the note list per step would
+   * be O(notes x steps). Rebuilding costs O(n + steps), sub-millisecond, and only
+   * happens on user actions rather than per tick.
+   */
+  private noteIndex = new Map<string, NoteIndex>();
   private transport: TransportState = { playing: false, bpm: 120, position: 0, anchoredAt: 0 };
 
   // Lookahead scheduler state (Chris Wilson's "A Tale of Two Clocks" pattern).
@@ -81,6 +125,73 @@ export class SequencerEngine {
     this.listeners.get(event)?.forEach((fn) => fn(payload));
   }
 
+  // ------------------------------------------------------------------- fx buses
+
+  /** Get (creating on first use) a track's output bus. Voices connect to `input`. */
+  private ensureBus(trackId: string): TrackBus {
+    let bus = this.buses.get(trackId);
+    if (bus) return bus;
+    const input = this.ctx.createGain();
+    bus = { input, effects: [], masterConnected: false };
+    this.buses.set(trackId, bus);
+    return bus;
+  }
+
+  /**
+   * Push a track's fx config into its bus. Called on every pattern push (cheap —
+   * just gain/buffer assignments), so knob drags and peer updates apply live
+   * without rebuilding the graph or interrupting scheduled notes.
+   */
+  private applyTrackFx(track: Track): void {
+    const bus = this.ensureBus(track.id);
+    const instances = track.fx?.instances ?? [];
+
+    if (instances.length === 0) {
+      if (!bus.masterConnected) {
+        bus.input.connect(this.master);
+        bus.masterConnected = true;
+      }
+      for (const effect of bus.effects) effect.dispose();
+      bus.effects = [];
+      return;
+    }
+
+    // Fast path: instance set unchanged (same ids, same types) — just update params.
+    const sameSet = bus.effects.length === instances.length &&
+      bus.effects.every((e, i) => e.type === instances[i]!.type);
+    if (sameSet) {
+      for (let i = 0; i < instances.length; i++) {
+        const inst = instances[i]!;
+        // Push each param into the effect. The effect's setParam handles IR caching etc.
+        for (const [key, value] of Object.entries(inst.params)) {
+          bus.effects[i]?.setParam(key, value);
+        }
+      }
+      return;
+    }
+
+    // Instance set changed — rebuild the chain. Dispose old effects first.
+    for (const effect of bus.effects) effect.dispose();
+    bus.effects = [];
+
+    if (bus.masterConnected) {
+      bus.input.disconnect(this.master);
+      bus.masterConnected = false;
+    }
+
+    // Build a true serial chain. All outputs of one effect feed the next
+    // effect's input; only the final effect's outputs reach master.
+    let previousOutputs: GainNode[] = [bus.input];
+    for (const inst of instances) {
+      const effect = createEffectInstance(this.ctx, inst.type, inst.params);
+      if (!effect) continue; // unknown type — skip (server should have rejected this)
+      bus.effects.push(effect);
+      for (const output of previousOutputs) output.connect(effect.getInput());
+      previousOutputs = effect.getOutputs();
+    }
+    for (const output of previousOutputs) output.connect(this.master);
+  }
+
   // ---------------------------------------------------------------- lifecycle
 
   /** Call from a click/keydown handler. Returns true once audio is unlocked. */
@@ -97,6 +208,15 @@ export class SequencerEngine {
 
   setPattern(pattern: Pattern): void {
     this.pattern = pattern;
+    const steps = totalSteps(pattern);
+    // Rebuilt unconditionally, every call. Deliberately NOT guarded on `track.notes`
+    // identity: the broadcast handler replaces room state with a structuredClone, so
+    // note arrays are new objects after every single edit and an identity check would
+    // never hit. This is cheap enough that correctness beats cleverness here.
+    this.noteIndex.clear();
+    for (const track of pattern.tracks) {
+      this.noteIndex.set(track.id, buildNoteIndex(track.notes ?? [], steps));
+    }
     // Rebuild voices when the track list changes shape.
     const ids = new Set(pattern.tracks.map((t) => t.id));
     for (const [id, voice] of this.voices) {
@@ -106,12 +226,17 @@ export class SequencerEngine {
       }
     }
     for (const track of pattern.tracks) {
+      // Every voice connects to the track's bus input, not master directly —
+      // that's what gives each track its own dry/wet split.
+      const out = this.ensureBus(track.id).input;
       if (track.kind === 'synth' && !this.voices.has(track.id)) {
-        this.voices.set(track.id, new SynthVoice(this.ctx, this.master, track.voice));
+        this.voices.set(track.id, new SynthVoice(this.ctx, out, track.voice));
       }
       if (track.kind === 'piano' && !this.pianos.has(track.id)) {
-        this.pianos.set(track.id, new PianoVoice(this.ctx, this.master));
+        this.pianos.set(track.id, new PianoVoice(this.ctx, out));
       }
+      // Apply fx config on every push so peer updates and knob drags land live.
+      this.applyTrackFx(track);
     }
     // Dispose piano voices whose tracks are gone or no longer piano.
     for (const [id, piano] of this.pianos) {
@@ -119,6 +244,14 @@ export class SequencerEngine {
       if (!track || track.kind !== 'piano') {
         piano.dispose();
         this.pianos.delete(id);
+      }
+    }
+    // Tear down buses for tracks that are gone.
+    for (const [id, bus] of this.buses) {
+      if (!ids.has(id)) {
+        bus.input.disconnect();
+        for (const effect of bus.effects) effect.dispose();
+        this.buses.delete(id);
       }
     }
   }
@@ -174,7 +307,12 @@ export class SequencerEngine {
     // At 32 steps/bar: 8 steps per beat (32nd notes).
     const stepsPerBeat = this.pattern ? this.pattern.stepsPerBar / 4 : 4;
     const stepsPerSec = (this.transport.bpm / 60) * stepsPerBeat;
-    return this.anchorPosition + elapsed * stepsPerSec;
+    const raw = this.anchorPosition + elapsed * stepsPerSec;
+    const range = this.transport.loopRange;
+    if (!range || raw < range.end) return raw;
+    const span = range.end - range.start;
+    if (span <= 0) return range.start;
+    return range.start + ((raw - range.start) % span);
   }
 
   private tick(): void {
@@ -189,6 +327,8 @@ export class SequencerEngine {
 
       this.scheduleStep(stepIndex, this.nextStepTime);
       this.nextStepIndex++;
+      const range = this.transport.loopRange;
+      if (range && this.nextStepIndex >= range.end) this.nextStepIndex = range.start;
       this.nextStepTime += secPerStep;
     }
 
@@ -204,29 +344,59 @@ export class SequencerEngine {
     // Same per-step duration the scheduler clock advances by — notes hold for
     // (len - 1) of these past their start step.
     const secPerStep = 60 / this.transport.bpm / (pattern.stepsPerBar / 4);
+    // Solo gating: when any track is soloed, only soloed tracks sound.
+    const anySolo = pattern.tracks.some((t) => t.solo);
     for (const track of pattern.tracks) {
-      if (track.muted || !track.steps[step]) continue;
-      const velocity = track.velocities[step] ?? 0.8;
+      if (track.muted || (anySolo && !track.solo)) continue;
+      const idx = this.noteIndex.get(track.id);
+      if (!idx) continue;
+      // Only notes that *start* here. A note spanning four steps fires once, not on
+      // every step it covers — the read-only overview grid lights all of them, but
+      // retriggering per covered step is what made long notes sound like tremolo.
+      const notes = notesStartingAt(idx, step);
+      if (notes.length === 0) continue;
 
       // Sample automation lanes at this step for live parameter modulation.
       const params = this.sampleParams(track, step);
+      this.fireTrack(track, notes, time, params, secPerStep);
+    }
+  }
 
-      if (track.kind === 'piano') {
-        // Only notes that *start* here. A note spanning four steps must fire once,
-        // not on every step it covers — the mirror lights all of them for the UI.
-        const notes = getStepNotes(track, step);
-        if (notes.length === 0) continue;
-        const piano = this.pianos.get(track.id);
-        for (const n of notes) {
-          // Hold past this step's boundary so the note rings for its full length.
-          const holdSec = (noteLen(n) - 1) * secPerStep;
-          piano?.trigger(n.note, time, n.velocity * track.volume, params, holdSec);
-        }
-      } else if (track.kind === 'drum') {
-        this.drums.trigger(track.note, time, velocity * track.volume, params);
-      } else {
-        const voice = this.voices.get(track.id);
-        voice?.trigger(track.note, time, velocity * track.volume, params);
+  /**
+   * Fire a set of notes on one track at one instant. Shared by the realtime
+   * scheduler and the offline renderer so the two cannot disagree about what a
+   * note sounds like — that duplication is how the export used to drift from
+   * playback.
+   */
+  private fireTrack(
+    track: Track,
+    notes: Note[],
+    time: number,
+    params: Record<string, number>,
+    secPerStep: number,
+  ): void {
+    if (track.kind === 'piano') {
+      const piano = this.pianos.get(track.id);
+      for (const n of notes) {
+        // Hold past this step's boundary so the note rings for its full length.
+        const holdSec = (n.len - 1) * secPerStep;
+        piano?.trigger(n.pitch, time, n.velocity * track.volume, params, holdSec);
+      }
+    } else if (track.kind === 'drum' || track.kind === 'drumKit') {
+      // Each note's pitch selects the kit piece, so one drum track can play a mixed
+      // kit. Percussion envelopes are self-terminating, so `len` is not applied here.
+      for (const n of notes) {
+        this.drums.trigger(n.pitch, time, n.velocity * track.volume, params);
+      }
+    } else {
+      const voice = this.voices.get(track.id);
+      for (const n of notes) {
+        // NOTE: SynthVoice has no hold parameter, so a synth note's `len` is not yet
+        // audible — it rings for its envelope length regardless. Wiring sustain into
+        // the synth voices needs a voice-budget pass first (a long note now builds a
+        // graph that outlives its step), so this is left as an explicit follow-up
+        // rather than silently ignored.
+        voice?.trigger(n.pitch, time, n.velocity * track.volume, params);
       }
     }
   }
@@ -260,41 +430,58 @@ export class SequencerEngine {
     master.connect(off.destination);
 
     // Re-instantiate voices against the offline context (they hold ctx refs).
+    // Each track gets its own bus here too — same dry/wet structure as realtime,
+    // so an exported WAV carries the same reverb as playback.
     const offlineDrums = new DrumKit(off, master);
     const offlineVoices = new Map<string, SynthVoice>();
     const offlinePianos = new Map<string, PianoVoice>();
     for (const track of pattern.tracks) {
+      const input = off.createGain();
+      // Build the effect chain in the offline context. Fresh instances per render:
+      // effects hold buffers/nodes bound to their context, and an AudioBuffer can't
+      // cross contexts — so the live cache doesn't apply here.
+      const instances = track.fx?.instances ?? [];
+      let previousOutputs: GainNode[] = [input];
+      for (const inst of instances) {
+        const effect = createEffectInstance(off, inst.type, inst.params);
+        if (!effect) continue;
+        for (const output of previousOutputs) output.connect(effect.getInput());
+        previousOutputs = effect.getOutputs();
+      }
+      for (const output of previousOutputs) output.connect(master);
+
       if (track.kind === 'synth') {
-        offlineVoices.set(track.id, new SynthVoice(off, master, track.voice));
+        offlineVoices.set(track.id, new SynthVoice(off, input, track.voice));
       }
       if (track.kind === 'piano') {
-        offlinePianos.set(track.id, new PianoVoice(off, master));
+        offlinePianos.set(track.id, new PianoVoice(off, input));
       }
     }
 
+    // Indexes built here rather than read from `this.noteIndex`: the render may cover
+    // fewer bars than the live pattern, and reusing a stale index would fire notes
+    // outside the rendered window.
+    const indexes = new Map<string, NoteIndex>();
+    for (const track of pattern.tracks) {
+      indexes.set(track.id, buildNoteIndex(track.notes ?? [], steps));
+    }
+
+    // Solo gating, same policy as realtime playback.
+    const anySolo = pattern.tracks.some((t) => t.solo);
     for (let step = 0; step < steps; step++) {
       const time = step * secPerStep;
       for (const track of pattern.tracks) {
-        if (track.muted || !track.steps[step]) continue;
-        const velocity = track.velocities[step] ?? 0.8;
+        if (track.muted || (anySolo && !track.solo)) continue;
+        const idx = indexes.get(track.id);
+        if (!idx) continue;
+        const notes = notesStartingAt(idx, step);
+        if (notes.length === 0) continue;
         const params: Record<string, number> = {};
         for (const lane of track.automation) {
           if (lane.points.length > 0) params[lane.param] = sampleAutomation(lane, step);
         }
-        if (track.kind === 'piano') {
-          // Note *starts* only — see scheduleStep() for why this matters.
-          const notes = getStepNotes(track, step);
-          if (notes.length === 0) continue;
-          const piano = offlinePianos.get(track.id);
-          for (const n of notes) {
-            const holdSec = (noteLen(n) - 1) * secPerStep;
-            piano?.trigger(n.note, time, n.velocity * track.volume, params, holdSec);
-          }
-        } else if (track.kind === 'drum') {
-          offlineDrums.trigger(track.note, time, velocity * track.volume, params);
-        } else {
-          offlineVoices.get(track.id)?.trigger(track.note, time, velocity * track.volume, params);
-        }
+        // Same dispatch as realtime playback — see fireTrack().
+        this.fireOffline(track, notes, time, params, secPerStep, offlineDrums, offlineVoices, offlinePianos);
       }
     }
 
@@ -302,13 +489,69 @@ export class SequencerEngine {
     return audioBufferToWav(rendered);
   }
 
-  /** Preview a note immediately (for piano roll clicks outside the scheduler). */
+  /** Offline twin of `fireTrack`, bound to the render context's voices. */
+  private fireOffline(
+    track: Track,
+    notes: Note[],
+    time: number,
+    params: Record<string, number>,
+    secPerStep: number,
+    drums: DrumKit,
+    voices: Map<string, SynthVoice>,
+    pianos: Map<string, PianoVoice>,
+  ): void {
+    if (track.kind === 'piano') {
+      const piano = pianos.get(track.id);
+      for (const n of notes) {
+        const holdSec = (n.len - 1) * secPerStep;
+        piano?.trigger(n.pitch, time, n.velocity * track.volume, params, holdSec);
+      }
+    } else if (track.kind === 'drum' || track.kind === 'drumKit') {
+      for (const n of notes) {
+        drums.trigger(n.pitch, time, n.velocity * track.volume, params);
+      }
+    } else {
+      const voice = voices.get(track.id);
+      for (const n of notes) {
+        voice?.trigger(n.pitch, time, n.velocity * track.volume, params);
+      }
+    }
+  }
+
+  /**
+   * Audition one note outside the scheduler — used when placing or editing a note so
+   * you hear what you just drew. Dispatches on track kind rather than only serving
+   * piano, since every kind now has notes to audition.
+   *
+   * Deliberately NOT gated on mute/solo: while editing a muted or un-soloed track
+   * the user still needs to hear the note they're drawing, so this bypasses the
+   * playback gating in scheduleStep/renderOffline.
+   */
   previewNote(trackId: string, note: number, velocity = 0.8, steps = 1): void {
     const track = this.pattern?.tracks.find((t) => t.id === trackId);
-    if (!track || track.kind !== 'piano') return;
+    if (!track) return;
+    const params: Record<string, number> = {};
+    for (const lane of track.automation) {
+      if (lane.points.length > 0) params[lane.param] = sampleAutomation(lane, this.transport.position);
+    }
+    if (track.kind === 'drum' || track.kind === 'drumKit') {
+      this.drums.trigger(note, this.ctx.currentTime + 0.01, velocity * track.volume, params);
+      return;
+    }
+    if (track.kind === 'synth') {
+      let voice = this.voices.get(trackId);
+      if (!voice) {
+        // Auditioning goes through the track's bus too, so a previewed note
+        // carries the same reverb as playback.
+        voice = new SynthVoice(this.ctx, this.ensureBus(trackId).input, track.voice);
+        this.voices.set(trackId, voice);
+      }
+      voice.trigger(note, this.ctx.currentTime + 0.01, velocity * track.volume, params);
+      return;
+    }
     let piano = this.pianos.get(trackId);
     if (!piano) {
-      piano = new PianoVoice(this.ctx, this.master);
+      piano = new PianoVoice(this.ctx, this.ensureBus(trackId).input);
       this.pianos.set(trackId, piano);
     }
     // Preview at the note's real length so a long note sounds like itself.

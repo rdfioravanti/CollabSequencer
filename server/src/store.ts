@@ -6,7 +6,18 @@
 
 import { readFile, writeFile, unlink, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { normalizeTrack, normalizeTrackFx, resizePatternNotes, totalSteps } from '../../shared/src/index.js';
 import type { Pattern, RoomState, Snapshot, TransportState } from '@collab/shared';
+
+const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+function validateId(id: string, kind: string): void {
+  if (!SAFE_ID.test(id)) throw new Error(`Invalid ${kind} id`);
+}
+
+function isMissingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+}
 
 export interface RoomStore {
   /** Load a room's live state, or null if it doesn't exist / has expired. */
@@ -64,44 +75,52 @@ export class FileStore implements RoomStore {
   }
 
   async loadRoom(roomId: string): Promise<RoomState | null> {
+    validateId(roomId, 'room');
     try {
       const data = await readFile(join(this.roomsDir, `${roomId}.json`), 'utf-8');
       return JSON.parse(data) as RoomState;
-    } catch {
-      return null;
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      throw error;
     }
   }
 
   async saveRoom(state: RoomState): Promise<void> {
+    validateId(state.roomId, 'room');
     await mkdir(this.roomsDir, { recursive: true });
     await writeFile(join(this.roomsDir, `${state.roomId}.json`), JSON.stringify(state, null, 2));
   }
 
   async deleteRoom(roomId: string): Promise<void> {
+    validateId(roomId, 'room');
     try {
       await unlink(join(this.roomsDir, `${roomId}.json`));
-    } catch {
-      // Ignore ENOENT — file doesn't exist.
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
     }
   }
 
   async saveSnapshot(snapshot: Snapshot): Promise<void> {
+    validateId(snapshot.id, 'snapshot');
     await mkdir(this.snapshotsDir, { recursive: true });
     await writeFile(join(this.snapshotsDir, `${snapshot.id}.json`), JSON.stringify(snapshot, null, 2));
   }
 
   async loadSnapshot(id: string): Promise<Snapshot | null> {
+    validateId(id, 'snapshot');
     try {
       const data = await readFile(join(this.snapshotsDir, `${id}.json`), 'utf-8');
       return JSON.parse(data) as Snapshot;
-    } catch {
-      return null;
+    } catch (error) {
+      if (isMissingFile(error)) return null;
+      throw error;
     }
   }
 }
 
 /** Create a fresh room state for a roomId that has never been seen. */
 export function freshRoom(roomId: string, pattern: Pattern, transport: TransportState): RoomState {
+  validateId(roomId, 'room');
   return {
     roomId,
     patterns: [pattern],
@@ -113,14 +132,16 @@ export function freshRoom(roomId: string, pattern: Pattern, transport: Transport
 
 /** Migrate old room state (single pattern) to new structure (multiple patterns). */
 export function migrateRoomState(oldState: any): RoomState {
-  // If already has patterns array, return as-is
+  // If already has patterns array, normalise and return.
   if (Array.isArray(oldState.patterns)) {
-    return oldState as RoomState;
+    const state = oldState as RoomState;
+    normalizeAllPatterns(state);
+    return state;
   }
 
   // Old format: single `pattern` field
   const pattern = oldState.pattern as Pattern;
-  return {
+  const state: RoomState = {
     roomId: oldState.roomId,
     patterns: [pattern],
     songOrder: [pattern.id],
@@ -128,4 +149,33 @@ export function migrateRoomState(oldState: any): RoomState {
     version: oldState.version || 0,
     password: oldState.password,
   };
+  normalizeAllPatterns(state);
+  return state;
+}
+
+/**
+ * Bring every pattern's tracks up to the current note model. Room files are wiped
+ * rather than migrated field-by-field, but a file written before this change can
+ * still be on disk — normalising on load means such a room loads empty-and-valid
+ * instead of crashing the scheduler or showing a phantom grid.
+ */
+function normalizeAllPatterns(state: RoomState): void {
+  for (const pattern of state.patterns) {
+    const oldStepsPerBar = pattern.stepsPerBar;
+    if (oldStepsPerBar !== 64) {
+      const newTotalSteps = pattern.bars * 64;
+      for (const track of pattern.tracks) {
+        track.notes = resizePatternNotes(track.notes ?? [], oldStepsPerBar, 64, newTotalSteps);
+      }
+      pattern.stepsPerBar = 64;
+    }
+    pattern.snapResolution ??= '64th';
+    const steps = totalSteps(pattern);
+    for (const track of pattern.tracks) {
+      normalizeTrack(track, steps);
+      // Clamp effect params into range so a hand-edited or stale room file can't
+      // feed the engine garbage wet/decay values.
+      normalizeTrackFx(track);
+    }
+  }
 }

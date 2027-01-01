@@ -5,7 +5,8 @@
  * easy to audit and keeps client/server from drifting apart.
  */
 
-import type { AutomationLane, Pattern, PresenceUser, RoomState, StepNote, Track, TransportState } from './model.js';
+import type { AutomationLane, AutomationSettings, Pattern, PresenceUser, PublicRoomState, SnapResolution, Track, TrackFx, TransportState } from './model.js';
+import type { Note } from './notes.js';
 
 /** Message envelope: every frame carries a type and an optional correlation id. */
 export interface Envelope<T extends string, P> {
@@ -35,40 +36,24 @@ export interface RoomPasswordPayload {
   password: string | null;
 }
 
-/** Toggle/flip a single step. `on` may be omitted to flip the current value. */
-export interface StepTogglePayload {
-  trackId: string;
-  step: number;
-  on?: boolean;
-}
-
-/** Set velocity for one step (e.g. from a drag or accent). */
-export interface VelocitySetPayload {
-  trackId: string;
-  step: number;
-  velocity: number; // 0..1
-}
-
-/** Replace the full note list at one step of a pitched track. Empty array = remove all notes. */
-export interface NoteSetPayload {
-  trackId: string;
-  step: number;
-  notes: StepNote[];
-}
-
 /**
- * Replace several steps' note lists in one message.
- *
- * A single edge-resize can move a note's start backwards, which means clearing
- * the old start step and writing a new one. Sent as two separate `note.set`s
- * those apply in an order that leaves the mirrored grid lit over steps no note
- * covers — the original note appears to survive underneath the resized one. One
- * message applies them together and recomputes the mirror once, so ordering can't
- * matter.
+ * One note edit. A single op type rather than several narrow messages, because
+ * client and server both apply it through `applyNoteOp` in shared/src/notes.ts —
+ * one code path means the two sides cannot drift apart, and undo has one replay
+ * shape instead of one per operation.
  */
-export interface NoteSetBatchPayload {
+export type NoteOp =
+  | { op: 'place'; note: { id?: string; pitch: number; startStep: number; len: number; velocity: number } }
+  | { op: 'move'; id: string; startStep: number }
+  | { op: 'resize'; id: string; len: number }
+  | { op: 'delete'; id: string }
+  | { op: 'velocity'; id: string; velocity: number }
+  /** Replace the track's whole note list — paste, and undo of a bulk change. */
+  | { op: 'replace'; notes: Note[] };
+
+export interface NoteMutatePayload {
   trackId: string;
-  changes: { step: number; notes: StepNote[] }[];
+  mut: NoteOp;
 }
 
 /** Replace an entire automation lane (points array) for a track/param. */
@@ -87,13 +72,30 @@ export interface TransportUpdatePayload {
   mode?: 'loop' | 'song';
   /** Index in songOrder (song mode only). */
   currentPatternIndex?: number;
+  loopRange?: { start: number; end: number } | null;
+  locators?: Array<{ id: string; name: string; position: number }>;
 }
 
 export interface TrackMetaPayload {
   trackId: string;
   muted?: boolean;
+  solo?: boolean;
+  /** `null` clears the color; a CSS color string sets it. */
+  color?: string | null;
   volume?: number;
   name?: string;
+}
+
+/** Replace a track's effects configuration (the full rack of effect instances). */
+export interface TrackFxPayload {
+  trackId: string;
+  fx: TrackFx;
+}
+
+/** Replace or clear a track's automation settings (snap quantization). null removes them. */
+export interface TrackSettingsPayload {
+  trackId: string;
+  settings: AutomationSettings | null;
 }
 
 /** Add a new track to the pattern. Client generates the full Track object. */
@@ -111,6 +113,7 @@ export interface PatternResizePayload {
   bars: number;
   /** Optional new grid resolution (16 or 32 steps per bar). Omit to keep current. */
   stepsPerBar?: number;
+  snapResolution?: SnapResolution;
 }
 
 /** Reorder tracks in the pattern (full array after swap). */
@@ -168,13 +171,12 @@ export type ClientMessage =
   | Envelope<'pattern.rename', PatternRenamePayload>
   | Envelope<'cursor.update', CursorUpdatePayload>
   | Envelope<'chat.send', ChatSendPayload>
-  | Envelope<'step.toggle', StepTogglePayload>
-  | Envelope<'velocity.set', VelocitySetPayload>
-  | Envelope<'note.set', NoteSetPayload>
-  | Envelope<'note.set.batch', NoteSetBatchPayload>
+  | Envelope<'note.mutate', NoteMutatePayload>
   | Envelope<'automation.set', AutomationSetPayload>
   | Envelope<'transport.update', TransportUpdatePayload>
   | Envelope<'track.meta', TrackMetaPayload>
+  | Envelope<'track.fx', TrackFxPayload>
+  | Envelope<'track.settings', TrackSettingsPayload>
   | Envelope<'track.add', TrackAddPayload>
   | Envelope<'track.remove', TrackRemovePayload>
   | Envelope<'pattern.resize', PatternResizePayload>
@@ -190,7 +192,7 @@ export type ClientMessageType = ClientMessage['type'];
 
 /** Sent once on join: full room state + current presence roster. */
 export interface RoomSyncPayload {
-  room: RoomState;
+  room: PublicRoomState;
   users: PresenceUser[];
 }
 
@@ -219,24 +221,9 @@ export interface ChatEvent {
  * re-render only the affected region. `version` lets clients detect gaps and
  * request a full resync.
  */
-export interface StepToggleEvent extends StepTogglePayload {
+export interface NoteMutateEvent extends NoteMutatePayload {
   version: number;
   by: string; // user id
-}
-
-export interface VelocitySetEvent extends VelocitySetPayload {
-  version: number;
-  by: string;
-}
-
-export interface NoteSetEvent extends NoteSetPayload {
-  version: number;
-  by: string;
-}
-
-export interface NoteSetBatchEvent extends NoteSetBatchPayload {
-  version: number;
-  by: string;
 }
 
 export interface AutomationSetEvent {
@@ -253,6 +240,18 @@ export interface TransportUpdateEvent {
 }
 
 export interface TrackMetaEvent extends TrackMetaPayload {
+  version: number;
+  by: string;
+}
+
+/** Broadcast when a track's effects configuration changes. */
+export interface TrackFxEvent extends TrackFxPayload {
+  version: number;
+  by: string;
+}
+
+/** Broadcast when a track's automation settings change. */
+export interface TrackSettingsEvent extends TrackSettingsPayload {
   version: number;
   by: string;
 }
@@ -287,7 +286,7 @@ export interface PatternReorderedEvent {
 
 /** Full state push — used on join, resync, and snapshot load. */
 export interface RoomStateChangedPayload {
-  room: RoomState;
+  room: PublicRoomState;
   version: number;
 }
 
@@ -298,7 +297,7 @@ export interface SnapshotSavedPayload {
 }
 
 export interface SnapshotLoadedPayload {
-  room: RoomState;
+  room: PublicRoomState;
 }
 
 export interface ErrorPayload {
@@ -310,13 +309,12 @@ export type ServerMessage =
   | Envelope<'room.sync', RoomSyncPayload>
   | Envelope<'presence.update', PresenceUpdatePayload>
   | Envelope<'chat', ChatEvent>
-  | Envelope<'step.toggle', StepToggleEvent>
-  | Envelope<'velocity.set', VelocitySetEvent>
-  | Envelope<'note.set', NoteSetEvent>
-  | Envelope<'note.set.batch', NoteSetBatchEvent>
+  | Envelope<'note.mutate', NoteMutateEvent>
   | Envelope<'automation.set', AutomationSetEvent>
   | Envelope<'transport.update', TransportUpdateEvent>
   | Envelope<'track.meta', TrackMetaEvent>
+  | Envelope<'track.fx', TrackFxEvent>
+  | Envelope<'track.settings', TrackSettingsEvent>
   | Envelope<'track.added', TrackAddedEvent>
   | Envelope<'track.removed', TrackRemovedEvent>
   | Envelope<'pattern.resized', PatternResizedEvent>

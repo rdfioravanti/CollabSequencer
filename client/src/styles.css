@@ -1,49 +1,167 @@
-/* Collab Sequencer — dark studio theme. Kept deliberately small; the MVP is
-   about the engine and sync, not a design system. */
+/* Collab Sequencer — DAW-inspired studio design system. */
 
 :root {
-  --bg: #131318;
-  --panel: #1c1c24;
-  --panel-2: #23232e;
-  --border: #2e2e3a;
-  --text: #e5e5ec;
-  --text-dim: #8b8b9e;
-  --accent: #60a5fa;
-  --accent-2: #34d399;
-  --step-on: #60a5fa;
-  --step-off: #262633;
-  --beat-line: #3a3a4a;
+  --bg: #0f1117;
+  --panel: #171b24;
+  --panel-2: #202631;
+  --panel-3: #252d39;
+  --border: #303949;
+  --border-soft: #242d3a;
+  --text: #edf1f7;
+  --text-dim: #98a3b4;
+  --text-faint: #657184;
+  --accent: #4f8cff;
+  --accent-hover: #6ba0ff;
+  --accent-soft: rgba(79, 140, 255, 0.16);
+  --accent-2: #45d6ad;
+  --danger: #ff6b78;
+  --warning: #f4bf58;
+  --step-on: #4f8cff;
+  --step-off: #1d2430;
+  --beat-line: #384456;
+  --radius-sm: 4px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --shadow-floating: 0 18px 48px rgba(0, 0, 0, 0.48);
+}
+
+.track-lane {
+  background-color: #151a22;
+  border-color: #293343;
 }
 
 * { box-sizing: border-box; }
+
+/* The app shell owns the viewport exactly — html/body never scroll, so nothing
+   (piano roll included) can push the footer off-screen or render behind it. */
+html, body, #root {
+  height: 100%;
+  overflow: hidden;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%; /* bounded by #root — the dock can never grow past the viewport */
+  padding: 10px;
+  gap: 8px;
+  background:
+    radial-gradient(circle at 50% 0%, rgba(79, 140, 255, 0.05), transparent 32%),
+    var(--bg);
+}
+
+/* Dark scrollbars everywhere — the default white ones clash with the studio theme. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-dim);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
 
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
-  font-size: 14px;
-}
-
-.app {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-  padding: 12px;
-  gap: 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .app-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
+  min-height: 42px;
+  padding: 0 4px;
 }
 
 .app-header h1 {
-  font-size: 18px;
+  font-size: 16px;
   margin: 0;
-  letter-spacing: 0.02em;
+  letter-spacing: -0.01em;
+  font-weight: 650;
+}
+
+.app-header-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 220px;
+}
+
+.app-header-divider {
+  width: 1px;
+  height: 24px;
+  background: var(--border);
+}
+
+.app-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.app-header-actions button,
+.btn-window-menu,
+.btn-leave-room {
+  min-height: 30px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  padding: 5px 9px;
+  cursor: pointer;
+}
+
+.room-code {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .08em;
+}
+
+.app-header-actions button:hover,
+.btn-window-menu:hover,
+.btn-leave-room:hover {
+  background: var(--panel-3);
+  border-color: #465268;
 }
 
 /* ---- Presence ---- */
@@ -92,21 +210,39 @@ body {
 .transport-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 12px;
-  background: var(--panel);
+  gap: 8px;
+  padding: 6px 8px;
+  background: linear-gradient(to bottom, var(--panel-2), var(--panel));
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
+  box-shadow: inset 0 1px rgba(255,255,255,.025);
 }
 
 .transport-bar button {
   background: var(--panel-2);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 6px 12px;
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
   cursor: pointer;
-  font-size: 14px;
+  font-size: 13px;
+}
+
+.transport-bar button:hover:not(:disabled) {
+  background: var(--panel-3);
+  border-color: #465268;
+}
+
+.transport-bar .play-btn {
+  min-width: 34px;
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.transport-bar .play-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .transport-bar button:disabled {
@@ -130,12 +266,133 @@ body {
 }
 
 .bpm-label input {
-  width: 64px;
+  width: 58px;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--text);
   padding: 4px 6px;
+}
+
+.bpm-stepper {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.bpm-stepper input {
+  width: 54px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: right;
+  padding-right: 4px;
+}
+
+.bpm-stepper button {
+  width: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: none;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--panel-2);
+  color: var(--text-dim);
+  line-height: 1;
+}
+
+.bpm-stepper button:hover {
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.transport-loop-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.transport-loop-range input {
+  width: 48px;
+  min-height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: right;
+  padding: 2px 4px;
+}
+
+.transport-loop-range button {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.loop-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.loop-field input {
+  width: 48px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 4px 6px;
+}
+
+.transport-loop-range button.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.loop-toggle {
+  min-height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-dim);
+  padding: 4px 9px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.loop-toggle.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.follow-toggle {
+  min-height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text-dim);
+  padding: 4px 9px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.follow-toggle.active {
+  background: var(--panel-3);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .position-display {
@@ -145,47 +402,366 @@ body {
   font-size: 12px;
 }
 
-/* ---- Main layout ---- */
-
-.app-main {
+.transport-group {
   display: flex;
-  gap: 12px;
+  align-items: center;
+  gap: 6px;
+  padding-right: 8px;
+  border-right: 1px solid var(--border);
+}
+
+.transport-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-dim);
+  font-size: 11px;
+  margin-left: auto;
+}
+
+/* ---- Docked window layout ---- */
+
+.dock-layout {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 0;
+}
+
+.dock-region::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  box-shadow: inset 0 1px rgba(255,255,255,.018);
+}
+
+.dock-region {
+  position: relative;
+}
+
+.popout-pane {
+  width: 100vw;
+  height: 100vh;
+  min-height: 0;
+  background: var(--panel);
+}
+
+.popout-pane > .window-content,
+.popout-pane .window {
+  width: 100%;
+  height: 100%;
+}
+
+.floating-pane {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  min-width: 320px;
+  min-height: 240px;
+  resize: both;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  box-shadow: var(--shadow-floating);
+}
+
+.floating-pane-toolbar,
+.dock-maximized-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.floating-pane-toolbar span,
+.dock-maximized-toolbar span {
+  flex: 1;
+}
+
+.dock-maximized {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
 }
 
-.side-panel {
-  width: 320px;
-  flex-shrink: 0;
+.dock-top {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 0;
+}
+
+.dock-region {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  min-width: 0;
+  min-height: 0;
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
-  overflow-y: auto;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: inset 0 1px rgba(255,255,255,.02);
 }
 
-.track-picker {
+.dock-left {
+  flex: 1;
+}
+
+.dock-right {
+  flex-shrink: 0;
+}
+
+.dock-top,
+.dock-bottom {
+  background: var(--bg);
+}
+
+/* The bottom row gets a fixed pixel height from the window manager (inline
+   style). It must never grow beyond that — otherwise the piano roll's full
+   grid would stretch it past the footer. */
+.dock-bottom {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  flex-shrink: 0;
+  overflow: hidden;
 }
 
-.track-picker button {
-  background: var(--panel-2);
-  border: 1px solid var(--border);
+.dock-bottom > .dock-region {
+  flex: 1;
+}
+
+/* ---- Dividers (resize handles) ---- */
+
+.divider {
+  background: var(--border);
+  flex-shrink: 0;
+  transition: background 0.15s;
+}
+
+.divider:hover {
+  background: var(--accent);
+}
+
+.divider-vertical {
+  width: 4px;
+  cursor: col-resize;
+}
+
+.divider-horizontal {
+  height: 4px;
+  cursor: row-resize;
+}
+
+/* ---- Tab bar ---- */
+
+.tab-bar {
+  display: flex;
+  gap: 2px;
+  background: linear-gradient(to bottom, var(--panel-2), var(--panel));
+  border-bottom: 1px solid var(--border);
+  padding: 3px 5px 0 5px;
+  overflow-x: auto;
+}
+
+.tab-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tab {
+  background: transparent;
+  border: none;
+  border-top-left-radius: var(--radius-sm);
+  border-top-right-radius: var(--radius-sm);
   color: var(--text-dim);
-  border-radius: 6px;
-  padding: 4px 10px;
+  padding: 5px 9px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+
+.tab.active {
+  box-shadow: inset 0 2px var(--accent);
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--panel);
+}
+
+.tab-menu-wrap {
+  position: relative;
+}
+
+.tab-menu-button {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 3px 5px;
+  border-radius: var(--radius-sm);
+}
+
+.tab-menu-button:hover {
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.tab-menu {
+  position: fixed;
+  z-index: 500;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-2);
+  box-shadow: var(--shadow-floating);
+}
+
+.tab-menu button {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   font-size: 12px;
 }
 
-.track-picker button.active {
-  border-color: var(--accent);
+.tab-menu button:hover {
+  background: var(--panel-3);
+}
+
+.tab-menu button.danger {
+  color: var(--danger);
+}
+
+.tab-menu-note {
+  display: block;
+  padding: 6px 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.tab:hover {
+  background: var(--panel);
   color: var(--text);
+}
+
+.tab.active {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom: 1px solid var(--panel);
+  margin-bottom: -1px;
+}
+
+.tab-close {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0 4px;
+  line-height: 1;
+  transition: color 0.15s;
+}
+
+.tab-action {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  padding: 2px 3px;
+  font-size: 11px;
+}
+
+.tab-action:hover {
+  color: var(--text);
+}
+
+.tab-close:hover {
+  color: var(--text);
+}
+
+.drag-ghost {
+  position: fixed;
+  pointer-events: none;
+  background: var(--panel-2);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--text);
+  opacity: 0.7;
+  z-index: 10000;
+  transform: translate(-50%, -50%);
+}
+
+/* ---- Window (titlebar + content) ---- */
+
+.window {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.window-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.window-title {
+  color: var(--text);
+}
+
+.window-close {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 16px;
+  padding: 0 4px;
+  line-height: 1;
+  transition: color 0.15s;
+}
+
+.window-close:hover {
+  color: var(--text);
+}
+
+.window-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto; /* panes that outgrow their region scroll here — never the page */
+  padding: 10px;
+}
+
+.window-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--text-dim);
+  font-size: 13px;
 }
 
 .track-controls {
@@ -200,6 +776,101 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ---- Per-track FX rack ---- */
+
+.fx-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.fx-header {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+}
+
+.fx-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
+.fx-knob {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+
+.fx-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+}
+
+.fx-value {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.fx-empty {
+  font-size: 12px;
+  color: var(--text-dim);
+  font-style: italic;
+}
+
+.fx-instance {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 4px;
+}
+
+.fx-instance-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.fx-instance-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.fx-remove {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 4px;
+}
+
+.fx-remove:hover {
+  color: var(--text);
+}
+
+.fx-add select {
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 12px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 3px;
 }
 
 /* ---- Step grid ---- */
@@ -218,9 +889,82 @@ body {
 .grid-header,
 .grid-row {
   display: grid;
-  gap: 3px;
+  gap: 1px;
   align-items: center;
   margin-bottom: 4px;
+}
+
+.grid-row {
+  /* Must match LABEL_WIDTH in timeline/geometry.ts (and the inline
+     gridTemplateColumns on .grid-header) so labels and step cells align. */
+  grid-template-columns: 140px minmax(0, 1fr);
+}
+
+.track-lane {
+  position: relative;
+  height: 26px;
+  min-width: calc(var(--grid-steps) * (var(--step-width) + var(--step-gap, 1px)) - var(--step-gap, 1px));
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background-color: var(--step-off);
+  background-image:
+    repeating-linear-gradient(
+      to right,
+      transparent 0,
+      transparent calc(var(--step-width) + var(--step-gap, 1px) - 1px),
+      var(--beat-line) calc(var(--step-width) + var(--step-gap, 1px))
+    );
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.track-lane {
+  height: 18px;
+  border-radius: 3px;
+}
+
+.track-pitch-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid rgba(48,57,73,.55);
+  background:
+    linear-gradient(to right, transparent calc(100% - 1px), rgba(48,57,73,.35) 100%);
+}
+
+.track-lane:hover {
+  border-color: #465268;
+}
+
+.track-note-span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 3px;
+  border: 1px solid var(--step-on);
+  border-radius: 2px;
+  background: linear-gradient(to bottom, #74aaff, var(--step-on));
+  box-shadow: inset 0 1px rgba(255,255,255,.18);
+  pointer-events: none;
+}
+
+.track-name-input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 3px;
+}
+
+.track-name-input:hover,
+.track-name-input:focus {
+  border-color: var(--border);
+  background: var(--panel-2);
+  outline: none;
 }
 
 .step-num {
@@ -238,11 +982,246 @@ body {
   min-width: 0;
 }
 
+.track-label {
+  position: relative;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  padding: 4px 8px;
+}
+
+.track-ms-toggles {
+  display: flex;
+  gap: 2px;
+}
+
+.track-mute-btn,
+.track-solo-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.track-mute-btn.active {
+  background: #e5484d;
+  border-color: #e5484d;
+  color: white;
+}
+
+.track-solo-btn.active {
+  background: #f5a623;
+  border-color: #f5a623;
+  color: black;
+}
+
+.track-color-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.track-color-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.color-picker-popover {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 100;
+  display: flex;
+  gap: 4px;
+  padding: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+.color-swatch-btn {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  padding: 0;
+}
+
+.color-swatch-btn.active {
+  outline: 2px solid var(--accent);
+}
+
+.color-swatch-btn.clear {
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.grid-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: var(--panel);
+}
+
+.timeline-loop-hit {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  /* LABEL_WIDTH (140) + GRID_PADDING (10) — must match geometry.ts so the
+     hit region starts exactly where stepToX(0) puts the first cell. The old
+     `left: 140px` omitted the padding, so drags in the leftmost 10px started
+     a loop one step to the right of where the brace rendered. */
+  left: 150px;
+  z-index: 11;
+  cursor: crosshair;
+}
+
+.timeline-loop-brace {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  z-index: 12;
+  border: 1px solid var(--accent);
+  border-top: 3px solid var(--accent);
+  background: rgba(79, 140, 255, 0.10);
+  pointer-events: auto;
+  cursor: grab;
+}
+
+.timeline-loop-brace:active {
+  cursor: grabbing;
+}
+
+/* Left/right edge hit zones for resizing — wider than the visual border so
+   they're easy to grab. Positioned outside the brace body. */
+.timeline-loop-brace::before,
+.timeline-loop-brace::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.timeline-loop-brace::before {
+  left: -4px;
+}
+
+.timeline-loop-brace::after {
+  right: -4px;
+}
+
+.timeline-locator {
+  position: absolute;
+  top: 0;
+  z-index: 13;
+  border: none;
+  background: transparent;
+  color: var(--accent-2);
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 18px;
+  padding: 0 2px;
+}
+
+/* Fixed-position wrapper so the locator menu isn't clipped by the grid's
+   overflow. TrackMenu positions itself absolutely inside this. */
+.locator-menu-wrap {
+  z-index: 200;
+}
+
+.grid-header .step-num {
+  color: var(--text-faint);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.grid-header .step-num.bar {
+  color: var(--text-dim);
+  border-left: 1px solid var(--beat-line);
+}
+
 .track-label-info {
   display: flex;
   flex-direction: column;
   min-width: 0;
   flex: 1;
+}
+
+.track-menu-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 10px;
+  padding: 2px 4px;
+  transition: color 0.15s;
+}
+
+.track-menu-btn:hover {
+  color: var(--text);
+}
+
+.track-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 100;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  min-width: 180px;
+  padding: 4px 0;
+}
+
+.track-menu-item {
+  display: block;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  text-align: left;
+  padding: 6px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background 0.15s;
+}
+
+.track-menu-item:hover:not(.disabled) {
+  background: var(--panel);
+}
+
+.track-menu-item.disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.track-menu-check {
+  display: inline-block;
+  width: 16px;
+  color: var(--accent);
+}
+
+.track-menu-separator {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 0;
 }
 
 /* Active track gets an accent outline on its label box. */
@@ -252,26 +1231,287 @@ body {
   padding-left: 6px;
 }
 
-/* ---- Piano panel (piano roll editor for pitched instruments) ---- */
+/* ---- Note grid editor (pitched instruments) ---- */
 
-.piano-panel {
-  display: flex;
-  flex: 0 0 45vh; /* bottom half-ish of the screen */
-  min-height: 260px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px;
+/* The window content hosting the roll must not scroll itself — it would let
+   the full-height grid render unbounded and the inner scroller never engage.
+   The roll fills its pane exactly; only .piano-roll-scroll scrolls. */
+.window-content.piano-roll-host {
+  padding: 0;
+  height: 100%;
   overflow: hidden;
+  display: flex; /* the roll fills the pane exactly — height:100% resolves against this */
+  flex-direction: column;
 }
 
 .piano-roll {
   display: flex;
-  flex: 1;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
   user-select: none;
   touch-action: none;
+}
+
+.piano-roll-editor {
+  flex-direction: column;
+}
+
+.piano-roll-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  background: var(--panel-2);
+  font-size: 12px;
+}
+
+.piano-roll-toolbar {
+  flex-wrap: wrap;
+}
+
+.piano-roll-toolbar {
+  min-height: 36px;
+  padding: 4px 8px;
+  box-shadow: inset 0 1px rgba(255,255,255,.02);
+}
+
+.piano-roll-toolbar select,
+.piano-roll-inspector input {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  min-height: 26px;
+  padding: 3px 6px;
+}
+
+.piano-roll-toolbar select:focus,
+.piano-roll-inspector input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.piano-roll-snap-help {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.piano-roll-tools {
+  display: flex;
+  gap: 2px;
+}
+
+.piano-roll-tools button {
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel);
+  color: var(--text-dim);
+  padding: 3px 7px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.piano-roll-tools button.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.piano-roll-selection {
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.piano-roll-inspector {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 42px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-top: none;
+  background: var(--panel);
+  font-size: 11px;
+}
+
+.piano-roll-inspector {
+  border-top: 1px solid var(--border);
+  min-height: 36px;
+  background: linear-gradient(to bottom, var(--panel), var(--panel-2));
+}
+
+.piano-roll-inspector label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.piano-roll-inspector input[type='number'] {
+  width: 64px;
+}
+
+.piano-roll-inspector input[type='range'] {
+  width: 120px;
+}
+
+.velocity-lane {
+  height: 118px;
+  flex: 0 0 118px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-top: none;
+  background:
+    linear-gradient(to top, rgba(96, 165, 250, 0.12), transparent),
+    var(--panel-2);
+}
+
+.velocity-lane {
+  border-top: 1px solid var(--border);
+  box-shadow: inset 0 1px rgba(255,255,255,.02);
+}
+
+.velocity-lane-content {
+  position: relative;
+  height: 96px;
+  min-width: 100%;
+  will-change: transform;
+}
+
+.velocity-lane-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 2px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.velocity-lane-header input,
+.velocity-lane-header select {
+  min-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 10px;
+}
+
+.velocity-lane-header input {
+  width: 48px;
+}
+
+.velocity-pitch-select {
+  max-width: 72px;
+  min-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 10px;
+}
+
+.velocity-lane-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(to bottom, transparent 24%, var(--border-soft) 25%, transparent 26%, transparent 49%, var(--border-soft) 50%, transparent 51%, transparent 74%, var(--border-soft) 75%, transparent 76%);
+  border-bottom: 1px solid var(--border);
+}
+
+.velocity-note {
+  position: absolute;
+  bottom: 0;
+  min-width: 8px;
+  border: 1px solid var(--accent);
+  border-bottom: 0;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+  opacity: 0.65;
+  cursor: ns-resize;
+  padding: 0;
+}
+
+.velocity-note.selected {
+  opacity: 1;
+  box-shadow: 0 0 0 2px #fff;
+}
+
+.velocity-note.highlighted {
+  opacity: 1;
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.piano-roll-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 24px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-top: none;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  background: var(--panel);
+  color: var(--text-dim);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+
+.piano-roll-status span:first-child {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.piano-roll-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+}
+
+.piano-roll-ruler {
+  display: flex;
+  height: 22px;
+  min-height: 22px;
+  border: 1px solid var(--border);
+  border-bottom: none;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.piano-roll-ruler-spacer {
+  flex: 0 0 56px;
+  border-right: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.piano-roll-ruler-content {
+  position: relative;
+  min-width: 100%;
+  will-change: transform;
+}
+
+.piano-roll-ruler-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--beat-line);
+  padding-left: 4px;
+  color: var(--text-dim);
+  font-size: 9px;
+  line-height: 21px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Left strip: compact vertical keyboard, C8 (top) → A0 (bottom). The outer
@@ -279,6 +1519,9 @@ body {
    vertical scroll (see PianoRoll.tsx). */
 .piano-roll-keys-viewport {
   flex: 0 0 56px;
+  /* The inner strip is translated in lockstep with the grid's scroll, so this
+     viewport never scrolls itself — a scrollbar here would double-scroll and
+     desync the keys. */
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 6px 0 0 6px;
@@ -325,12 +1568,28 @@ body {
   overflow: auto;
   border: 1px solid var(--border);
   border-left: none;
-  border-radius: 0 6px 6px 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
   background: var(--panel-2);
+  min-height: 0; /* allow flex child to shrink below content size */
+}
+
+.piano-roll-scroll {
+  background:
+    linear-gradient(to bottom, rgba(79,140,255,.025), transparent),
+    var(--panel-2);
 }
 
 .piano-roll-grid {
   min-width: 100%;
+}
+
+.piano-roll-grid::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(to right, transparent 0, transparent calc(100% - 1px), var(--border-soft) 100%);
 }
 
 /* Beat lines every 4 steps for orientation. */
@@ -376,8 +1635,27 @@ body {
   border: 1px solid #0b1220;
   border-radius: 2px;
   box-sizing: border-box;
-  pointer-events: none; /* clicks fall through to the cell underneath */
+  pointer-events: auto;
   z-index: 1;
+}
+
+.piano-roll-note {
+  background: linear-gradient(to bottom, #6ea2ff, #4f8cff);
+  border: 1px solid #2f70df;
+  box-shadow: inset 0 1px rgba(255,255,255,.16);
+}
+
+.piano-roll-note.selected {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--accent);
+  filter: brightness(1.15);
+}
+
+.piano-roll-marquee {
+  position: absolute;
+  z-index: 20;
+  border: 1px solid var(--accent);
+  background: rgba(96, 165, 250, 0.16);
+  pointer-events: none;
 }
 
 .piano-roll-note.black {
@@ -468,52 +1746,8 @@ body {
   border-color: var(--step-on);
 }
 
-.step-cell.selected {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-  z-index: 1;
-}
-
-/* ---- Velocity lane ---- */
-
 .track-group {
   display: contents;
-}
-
-.velocity-lane {
-  display: grid;
-  gap: 3px;
-  height: 40px;
-  background: var(--panel);
-  border-top: 1px solid var(--border);
-  cursor: pointer;
-  user-select: none;
-}
-
-.velocity-label {
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  font-size: 11px;
-  color: var(--text-dim);
-  border-right: 1px solid var(--border);
-}
-
-.velocity-step {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  border-right: 1px solid var(--border);
-}
-
-.velocity-bar {
-  width: 100%;
-  background: var(--text-dim);
-  transition: height 60ms linear;
-}
-
-.velocity-step.active .velocity-bar {
-  background: var(--accent-2);
 }
 
 /* Playhead overlay — moved imperatively by the Playhead component. */
@@ -641,10 +1875,63 @@ body {
   touch-action: none;
 }
 
+/* ---- Window reopen menu (header) ---- */
+
+.window-menu-wrap {
+  position: relative;
+}
+
+.btn-window-menu {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.btn-window-menu:hover {
+  border-color: var(--accent);
+}
+
+.window-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 160px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.window-menu-item {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.window-menu-item:hover {
+  background: var(--panel);
+  color: var(--accent);
+}
+
 /* ---- Share bar ---- */
 
 .share-bar {
   display: flex;
+  flex-shrink: 0; /* never let the dock squeeze the footer out of view */
   gap: 8px;
   padding: 8px 12px;
   background: var(--panel);
@@ -680,6 +1967,30 @@ body {
 .loading-error {
   color: #f87171;
   font-size: 15px;
+}
+
+/* ---- Transient server-rejection notice (mid-session) ---- */
+
+.notice-banner {
+  margin: 8px 12px 0;
+  padding: 8px 14px;
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  border-radius: 6px;
+  color: #f87171;
+  font-size: 13px;
+}
+
+.notice-banner {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid rgba(244, 191, 88, .35);
+  border-radius: var(--radius-md);
+  background: rgba(244, 191, 88, .1);
+  color: #f7d58a;
+  font-size: 12px;
 }
 
 /* ---- Room code badge (header) ---- */
@@ -988,6 +2299,57 @@ body {
   padding: 6px 0;
 }
 
+.measure-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.measure-control-label {
+  color: var(--text);
+  font-weight: 550;
+}
+
+.measure-control-input {
+  width: 48px;
+  min-height: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: right;
+  padding: 3px 5px;
+}
+
+.measure-control-input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.grid-toolbar {
+  min-height: 38px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.toolbar-btn {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+.toolbar-btn:hover {
+  background: var(--panel-3);
+  border-color: #465268;
+}
+
 .toolbar-group {
   display: flex;
   align-items: center;
@@ -1160,6 +2522,79 @@ body {
   background: rgba(248, 113, 113, 0.1);
 }
 
+/* ---- Mixer window ---- */
+
+.mixer {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+
+.mixer-empty {
+  color: var(--text-dim);
+  font-size: 13px;
+  padding: 20px;
+  text-align: center;
+}
+
+.mixer-channel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 140px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.mixer-channel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.mixer-channel-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mixer-mute,
+.mixer-solo {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.mixer-vol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mixer-fx-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+
+.mixer-fx-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 /* ---- Chat panel ---- */
 
 .chat-panel {
@@ -1295,15 +2730,11 @@ body {
 /* ---- Mobile / touch responsiveness ---- */
 
 /* Touch devices: bigger tap targets and no accidental text selection while
-   drumming in steps. Pointer-event handlers already allow touch (button check
-   is mouse-only), so taps toggle cells and drags on the velocity lane work. */
+   selecting tracks. Pointer-event handlers already allow touch (button check
+   is mouse-only), so tapping a cell activates its track. */
 @media (pointer: coarse) {
   .step-cell {
     height: 34px; /* larger tap target than the 26px desktop cell */
-  }
-
-  .velocity-lane {
-    height: 48px;
   }
 
   .toolbar-btn,
@@ -1323,9 +2754,9 @@ body {
 /* Narrow screens (phones): stack the side panel under the grid, let the page
    scroll vertically, and shrink fixed widths so nothing overflows. */
 @media (max-width: 768px) {
+  /* The shell stays viewport-locked on phones too — the footer must stay pinned
+     to the bottom. Regions stack and scroll internally instead of the page. */
   .app {
-    height: auto; /* allow natural page height instead of locked viewport */
-    min-height: 100vh;
     padding: 8px;
     gap: 8px;
   }
@@ -1339,31 +2770,58 @@ body {
     font-size: 15px;
   }
 
+  .app-header-brand {
+    min-width: 0;
+  }
+
+  .app-header-actions {
+    margin-left: 0;
+  }
+
+  .app-header-divider,
+  .room-code {
+    display: none;
+  }
+
   .transport-bar {
     flex-wrap: wrap;
     gap: 6px;
   }
 
-  .app-main {
-    flex-direction: column; /* grid on top, side panel below */
+  .dock-top {
+    flex-direction: column; /* stack regions vertically on narrow screens */
   }
 
-  .side-panel {
+  .dock-right {
     width: 100%; /* full width instead of fixed 320px column */
-    max-height: none;
+    max-height: 40vh;
+  }
+
+  .transport-status,
+  .position-display {
+    display: none;
+  }
+
+  .piano-roll-toolbar {
+    overflow-x: auto;
+  }
+
+  .piano-roll-inspector {
+    overflow-x: auto;
   }
 
   .step-grid {
-    max-height: 60vh; /* keep the grid from pushing the panel too far down */
+    max-height: 60vh; /* keep the grid from pushing panels too far down */
   }
 
   .share-bar {
     flex-wrap: wrap;
   }
 
-  .piano-panel {
-    flex-basis: auto;
-    height: 50vh; /* roll gets a comfortable fixed height on phones */
+  .dock-bottom {
+    height: auto !important; /* let content determine height on phones */
+    min-height: 200px;
+    max-height: 45vh; /* but never push the footer off-screen */
   }
 
   .piano-keyboard {

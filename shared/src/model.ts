@@ -2,44 +2,73 @@
  * Core data model for a jam room. These types are the single source of truth
  * for both client and server; anything persisted (snapshots) or broadcast over
  * the wire is composed from them.
+ *
+ * Note placement and editing live in shared/src/notes.ts — this file defines the
+ * shapes they operate on, plus the pitch bounds they validate against.
  */
 
-/** A 16th-note grid cell. Steps are always `stepsPerBar * bars` long. */
-export type StepValue = boolean;
-
-/** One simultaneous note within a step (piano/pitched tracks). */
-export interface StepNote {
-  /** MIDI note number, 21 (A0) – 108 (C8). */
-  note: number;
-  /** Per-note velocity, 0..1. */
-  velocity: number;
-  /**
-   * Length in steps, counted from its start step. Absent or 1 = single step.
-   * Optional so every note saved before durations existed stays valid — read it
-   * as `len ?? 1` everywhere.
-   */
-  len?: number;
-}
+import type { Note } from './notes.js';
 
 export interface Track {
   id: string;
   name: string;
   /** Synth voices are generated live; drum tracks play samples from a built-in kit; piano tracks are pitched and chord-capable. */
-  kind: 'synth' | 'drum' | 'piano';
+  kind: 'synth' | 'drum' | 'drumKit' | 'piano';
   voice: SynthVoice;
-  /** MIDI-ish note (0-127) used by synth voices and pitched drums; default/preview pitch for piano. */
+  /** Default/preview pitch for this track — what the editor places first, and what auditioning uses. Playback reads each note's own pitch. */
   note: number;
-  steps: StepValue[];
-  /** Per-step velocity, 0..1 — parallel array to `steps`. */
-  velocities: number[];
-  /** Pitched tracks only: per-step list of simultaneous notes. Absent/empty = no notes. */
-  notes?: StepNote[][];
+  /**
+   * The track's notes — the ONLY source of truth for what it plays. Flat list,
+   * sorted by (startStep, pitch). There is no parallel `steps`/`velocities`
+   * mirror: every view and every voice is derived from this list, so nothing can
+   * drift out of sync with it. See shared/src/notes.ts.
+   */
+  notes: Note[];
+  /** Velocity applied to newly placed notes; individual notes can be edited after. */
+  defaultVelocity: number;
   /** Parameter automation for this track, sampled at step resolution. */
   automation: AutomationLane[];
   /** Quantization settings for automation point placement. */
   automationSettings?: AutomationSettings;
+  /**
+   * The track's effects rack: an ordered list of effect instances, each one a
+   * registered effect type plus its own params. Adding a new effect means
+   * registering it in `shared/src/fx.ts` — no changes here or in the engine.
+   * Optional so rooms saved before effects existed load unchanged.
+   */
+  fx?: TrackFx;
   muted: boolean;
+  /** Solo overrides mute: when any track is soloed, only soloed tracks sound. */
+  solo?: boolean;
+  /** Optional accent color (CSS color string) used for track swatches and overview tinting. */
+  color?: string;
   volume: number; // 0..1
+}
+
+/**
+ * A track's effects rack. `instances` is ordered — the engine chains them in
+ * array order, so the rack reads left-to-right like a hardware outboard chain.
+ */
+export interface TrackFx {
+  instances: FxInstance[];
+}
+
+/** One effect instance on a track: which registered effect, plus its params. */
+export interface FxInstance {
+  /** Stable identity for React keys and drag targets. Never re-derived from position. */
+  id: string;
+  /** Key into the effect registry (see shared/src/fx.ts). */
+  type: string;
+  /** Effect-specific parameters, validated against the registered definition. */
+  params: Record<string, number>;
+}
+
+let fxInstanceCounter = 0;
+
+/** Generate an fx instance id. Same style as `createTrack`/`newNoteId`. */
+export function newFxInstanceId(): string {
+  fxInstanceCounter++;
+  return `fx-${Date.now().toString(36)}-${fxInstanceCounter}`;
 }
 
 export type SynthVoice = 'sub' | 'lead' | 'pluck' | 'pad' | 'bass' | 'arp';
@@ -60,7 +89,7 @@ export interface AutomationLane {
 export type AutomationParam = 'cutoff' | 'pitch' | 'gain';
 
 /** Snap resolution for automation point placement. */
-export type SnapResolution = 'off' | '16th' | '8th' | 'quarter';
+export type SnapResolution = 'off' | '64th' | '32nd' | '16th' | '8th' | 'quarter';
 
 /** Per-track automation settings controlling quantization behavior. */
 export interface AutomationSettings {
@@ -88,13 +117,20 @@ export interface TransportState {
   mode?: 'loop' | 'song';
   /** Index in songOrder of the currently playing pattern (song mode only). */
   currentPatternIndex?: number;
+  /** Inclusive/exclusive range in steps for loop-region playback. */
+  loopRange?: { start: number; end: number } | null;
+  /** Named timeline locators for quick navigation and loop regions. */
+  locators?: Array<{ id: string; name: string; position: number }>;
 }
 
 export interface Pattern {
   id: string;
   name: string;
   bars: number;
-  stepsPerBar: number; // 16 (16th notes) or 32 (32nd notes)
+  /** Playback/rendering resolution. Always 64th-note precision. */
+  stepsPerBar: number;
+  /** Where notes and note edges snap. The underlying grid remains 64th-note precision. */
+  snapResolution?: SnapResolution;
   tracks: Track[];
 }
 
@@ -111,6 +147,9 @@ export interface RoomState {
   password?: string;
 }
 
+/** Room state safe to send to clients. Authentication fields remain server-only. */
+export type PublicRoomState = Omit<RoomState, 'password'>;
+
 export interface PresenceUser {
   id: string;
   name: string;
@@ -126,7 +165,9 @@ export function totalSteps(pattern: Pick<Pattern, 'bars' | 'stepsPerBar'>): numb
   return pattern.bars * pattern.stepsPerBar;
 }
 
-// --- Piano / pitched track helpers -------------------------------------------
+// --- Pitch constants ---------------------------------------------------------
+// The note model itself lives in shared/src/notes.ts. These are the bounds it
+// validates against, kept here so both modules can share one definition.
 
 /** Lowest key on a standard 88-key piano (A0). */
 export const PIANO_MIN_NOTE = 21;
@@ -136,135 +177,6 @@ export const PIANO_MAX_NOTE = 108;
 export const MAX_CHORD_SIZE = 10;
 /** Cap on a single note's length in steps — bounds both a dragged note and the voice count. */
 export const MAX_NOTE_LEN = 64;
-
-/** A note's length in steps, defaulting to one for notes saved before durations existed. */
-export function noteLen(n: StepNote): number {
-  return Math.max(1, n.len ?? 1);
-}
-
-/** Notes *starting* at a step (empty array for synth/drum). Use this to trigger audio. */
-export function getStepNotes(track: Track, step: number): StepNote[] {
-  return track.notes?.[step] ?? [];
-}
-
-/** Whether a key is part of the chord at this step. */
-export function hasNoteAt(track: Track, step: number, note: number): boolean {
-  return getStepNotes(track, step).some((n) => n.note === note);
-}
-
-/**
- * Replace the full note list starting at one step and re-mirror `steps`/
- * `velocities` so the grid, velocity lane and copy/paste machinery keep working.
- * This is the ONLY place the mirror invariant should be written — server and
- * client both go through here to prevent drift.
- *
- * The mirror spans a note's whole duration: a note starting at step 4 lasting 8
- * steps lights steps 4–11, or the read-only grid row goes dark mid-note.
- */
-export function applyStepNotes(track: Track, step: number, notes: StepNote[]): void {
-  if (!track.notes) track.notes = [];
-  while (track.notes.length < track.steps.length) track.notes.push([]);
-  track.notes[step] = notes;
-
-  // Recompute the mirror over every step any note could still cover. A step is
-  // lit when a note starts there or an earlier long note still spans it.
-  let maxEnd = step + 1;
-  for (const n of notes) maxEnd = Math.max(maxEnd, step + noteLen(n));
-  const end = Math.min(track.steps.length, maxEnd);
-
-  for (let s = step; s < end; s++) {
-    let lit: StepNote[] = track.notes[s] ?? [];
-    if (lit.length === 0) {
-      // Walk back to the nearest start step and keep only notes still ringing.
-      for (let prev = s - 1; prev >= 0 && lit.length === 0; prev--) {
-        lit = (track.notes[prev] ?? []).filter((n) => prev + noteLen(n) > s);
-      }
-    }
-    track.steps[s] = lit.length > 0;
-    track.velocities[s] = lit.length > 0 ? Math.max(...lit.map((n) => n.velocity)) : 0.8;
-  }
-}
-
-/**
- * Apply several note-list replacements at once, then recompute the mirror over
- * every step they could affect.
- *
- * This exists because applying them one `applyStepNotes` call at a time is not
- * equivalent: each call only re-lights steps from its own step downward, so an
- * earlier call's result can be left stale by a later one. An edge-resize that
- * moves a note's start backwards sends "clear the old start" and "write the new
- * start" as separate steps — applied in either order, the mirror ends up lit
- * over a span no note actually covers, which reads on screen as the original
- * note surviving underneath the resized one. Batching removes the ordering
- * dependency entirely.
- */
-export function applyStepNotesBatch(track: Track, changes: { step: number; notes: StepNote[] }[]): void {
-  if (!track.notes) track.notes = [];
-  while (track.notes.length < track.steps.length) track.notes.push([]);
-
-  let maxEnd = 0;
-  for (const c of changes) {
-    track.notes[c.step] = c.notes;
-    for (const n of c.notes) maxEnd = Math.max(maxEnd, c.step + noteLen(n));
-  }
-
-  // Re-derive the mirror across the whole affected range rather than patching it
-  // per change: a step is lit exactly when some note starts at or before it and
-  // still spans it. The range starts at the earliest changed step, since that's
-  // the one whose own lighting may have just gone stale.
-  const start = Math.min(...changes.map((c) => c.step));
-  const end = Math.min(track.steps.length, Math.max(maxEnd, start + 1));
-  for (let s = start; s < end; s++) {
-    let lit: StepNote[] = track.notes[s] ?? [];
-    if (lit.length === 0) {
-      for (let prev = s - 1; prev >= 0 && lit.length === 0; prev--) {
-        lit = (track.notes[prev] ?? []).filter((n) => prev + noteLen(n) > s);
-      }
-    }
-    track.steps[s] = lit.length > 0;
-    track.velocities[s] = lit.length > 0 ? Math.max(...lit.map((n) => n.velocity)) : 0.8;
-  }
-}
-
-/**
- * Stretch note lengths when the grid resolution gets finer (16→32), so a note
- * keeps covering the same musical span. Shared by server and client — if these
- * two drift, peers see different patterns after a resolution change.
- */
-export function resampleNotes(notes: StepNote[], ratio: number): StepNote[] {
-  if (ratio === 1) return notes;
-  return notes.map((n) => ({ ...n, len: Math.max(1, Math.round(noteLen(n) * ratio)) }));
-}
-
-/**
- * Merge per-step note lists onto a coarser grid (32→16). Each new step keeps the
- * first source step's note per pitch — matching how steps/velocities merge — but
- * carries the *longest* span for that pitch, so a held note doesn't get truncated
- * to one coarse step just because another note shared its range.
- */
-export function mergeNotes(ranges: StepNote[][]): StepNote[] {
-  const merged = new Map<number, StepNote>();
-  for (const notes of ranges) {
-    for (const n of notes) {
-      const existing = merged.get(n.note);
-      if (!existing) merged.set(n.note, { ...n });
-      else if (noteLen(n) > noteLen(existing)) existing.len = noteLen(n);
-    }
-  }
-  return [...merged.values()];
-}
-
-/** Truncate/pad a per-step note array to `len`, clipping notes that hang off the end. */
-export function resizeNotes(notes: StepNote[][], len: number): StepNote[][] {
-  const out = Array.from({ length: len }, (_, i) => notes[i] ?? []);
-  // A note starting before the new end but running past it is clipped, not dropped.
-  for (let s = 0; s < len; s++) {
-    for (const n of out[s]!) {
-      if (s + noteLen(n) > len) n.len = len - s;
-    }
-  }
-  return out;
-}
 
 /** Get the first pattern from a room state (temporary helper during migration). */
 export function getCurrentPattern(room: RoomState): Pattern {
@@ -289,18 +201,32 @@ export function sampleAutomation(lane: AutomationLane, step: number): number {
   return last.value;
 }
 
+/**
+ * Build the demo pattern's notes from a predicate over steps, so the starter room
+ * reads as a rhythm rather than a list of literals. Ids are deterministic here —
+ * these are factory defaults, not user edits, and stable ids make the seed
+ * pattern diff cleanly.
+ */
+function demoNotes(prefix: string, totalSteps: number, pitch: number, every: (step: number) => boolean, len = 1): Note[] {
+  const out: Note[] = [];
+  for (let step = 0; step < totalSteps; step++) {
+    if (!every(step)) continue;
+    out.push({ id: `${prefix}-${step}`, pitch, startStep: step, len: Math.min(len, totalSteps - step), velocity: 0.8 });
+  }
+  return out;
+}
+
 export function createDefaultPattern(id = 'pattern-1'): Pattern {
-  const stepsPerBar = 16;
+  const stepsPerBar = 64;
   const bars = 2;
   const n = bars * stepsPerBar;
-  const emptySteps = () => Array.from({ length: n }, () => false);
-  const emptyVels = () => Array.from({ length: n }, () => 0.8);
 
   return {
     id,
     name: 'Untitled Jam',
     bars,
     stepsPerBar,
+    snapResolution: '64th',
     tracks: [
       {
         id: 'track-kick',
@@ -308,8 +234,8 @@ export function createDefaultPattern(id = 'pattern-1'): Pattern {
         kind: 'drum',
         voice: 'sub',
         note: 36,
-        steps: emptySteps().map((_, i) => i % 8 === 0),
-        velocities: emptyVels(),
+        notes: demoNotes('kick', n, 36, (s) => s % 8 === 0),
+        defaultVelocity: 0.9,
         automation: [],
         muted: false,
         volume: 0.9,
@@ -320,8 +246,8 @@ export function createDefaultPattern(id = 'pattern-1'): Pattern {
         kind: 'drum',
         voice: 'pluck',
         note: 42,
-        steps: emptySteps().map((_, i) => i % 2 === 1),
-        velocities: emptyVels(),
+        notes: demoNotes('hat', n, 42, (s) => s % 2 === 1),
+        defaultVelocity: 0.6,
         automation: [],
         muted: false,
         volume: 0.6,
@@ -332,8 +258,8 @@ export function createDefaultPattern(id = 'pattern-1'): Pattern {
         kind: 'synth',
         voice: 'sub',
         note: 33,
-        steps: emptySteps().map((_, i) => i % 4 === 0),
-        velocities: emptyVels(),
+        notes: demoNotes('bass', n, 33, (s) => s % 4 === 0),
+        defaultVelocity: 0.8,
         automation: [
           {
             id: 'auto-bass-cutoff',
@@ -354,8 +280,8 @@ export function createDefaultPattern(id = 'pattern-1'): Pattern {
         kind: 'synth',
         voice: 'lead',
         note: 69,
-        steps: emptySteps(),
-        velocities: emptyVels(),
+        notes: [],
+        defaultVelocity: 0.5,
         automation: [],
         muted: false,
         volume: 0.5,
@@ -395,30 +321,26 @@ const SYNTH_DEFAULT_NOTES: Record<SynthVoice, number> = {
 let trackCounter = 0;
 
 /**
- * Create a new empty track sized to the given pattern length. Used by the
- * "Add Track" UI — the client generates the full Track object and sends it
- * via `track.add`; the server validates shape and appends it.
+ * Create a new empty track. Used by the "Add Track" UI — the client generates the
+ * full Track object and sends it via `track.add`; the server validates shape and
+ * appends it. Notes start empty: placement happens in the per-track editor.
  */
 export function createTrack(
-  kind: 'synth' | 'drum' | 'piano',
-  opts: { voice?: SynthVoice; note?: number; name?: string; bars?: number; stepsPerBar?: number } = {},
+  kind: 'synth' | 'drum' | 'drumKit' | 'piano',
+  opts: { voice?: SynthVoice; note?: number; name?: string } = {},
 ): Track {
-  const bars = opts.bars ?? 2;
-  const stepsPerBar = opts.stepsPerBar ?? 16;
-  const n = bars * stepsPerBar;
   const voice: SynthVoice = opts.voice ?? 'pluck';
-  const note = opts.note ?? (kind === 'drum' ? DRUM_NOTES['hat']! : kind === 'piano' ? 60 : SYNTH_DEFAULT_NOTES[voice]);
+  const   note = opts.note ?? (kind === 'drum' || kind === 'drumKit' ? DRUM_NOTES['hat']! : kind === 'piano' ? 60 : SYNTH_DEFAULT_NOTES[voice]);
 
   trackCounter++;
   return {
     id: `track-${Date.now().toString(36)}-${trackCounter}`,
-    name: opts.name ?? (kind === 'drum' ? 'Drum' : kind === 'piano' ? 'Piano' : voice.charAt(0).toUpperCase() + voice.slice(1)),
+    name: opts.name ?? (kind === 'drum' ? 'Drum' : kind === 'drumKit' ? 'Drum Kit' : kind === 'piano' ? 'Piano' : voice.charAt(0).toUpperCase() + voice.slice(1)),
     kind,
     voice,
     note,
-    steps: Array.from({ length: n }, () => false),
-    velocities: Array.from({ length: n }, () => 0.8),
-    ...(kind === 'piano' ? { notes: Array.from({ length: n }, () => [] as StepNote[]) } : {}),
+    notes: [],
+    defaultVelocity: 0.8,
     automation: [],
     muted: false,
     volume: 0.8,

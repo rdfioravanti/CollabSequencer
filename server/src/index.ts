@@ -90,8 +90,13 @@ wss.on('connection', (socket: WebSocket) => {
     }
 
     if (msg.type === 'join') {
-      const presence = await manager.join(conn, msg.payload.roomId, msg.payload.user, msg.payload.password);
-      if (presence) joinedRoom = msg.payload.roomId;
+      try {
+        const presence = await manager.join(conn, msg.payload.roomId, msg.payload.user, msg.payload.password);
+        if (presence) joinedRoom = msg.payload.roomId;
+      } catch (error) {
+        console.error('[collab-server] failed to join room', error);
+        conn.send({ type: 'error', payload: { code: 'join_failed', message: 'Unable to open room' } });
+      }
       return;
     }
 
@@ -100,7 +105,12 @@ wss.on('connection', (socket: WebSocket) => {
       return;
     }
 
-    await manager.handle(conn, msg);
+    try {
+      await manager.handle(conn, msg);
+    } catch (error) {
+      console.error('[collab-server] failed to handle message', error);
+      conn.send({ type: 'error', payload: { code: 'server_error', message: 'Unable to apply action' } });
+    }
   });
 
   socket.on('close', () => {

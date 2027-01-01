@@ -13,16 +13,22 @@
 import { randomUUID } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
 import { migrateRoomState } from './store.js';
-import { applyStepNotes, applyStepNotesBatch, getCurrentPattern, MAX_CHORD_SIZE, MAX_NOTE_LEN, mergeNotes, noteLen, resampleNotes, resizeNotes, PIANO_MAX_NOTE, PIANO_MIN_NOTE } from '../../shared/src/model.js';
-import type { StepNote } from '../../shared/src/model.js';
+import { getCurrentPattern, MAX_CHORD_SIZE, MAX_NOTE_LEN, PIANO_MAX_NOTE, PIANO_MIN_NOTE, totalSteps } from '../../shared/src/model.js';
+import { validateFxParams } from '../../shared/src/fx.js';
+import type { SnapResolution } from '../../shared/src/model.js';
+import { applyNoteOp, findPitchOverlaps, MAX_FX_PER_TRACK, normalizeTrack, resizePatternNotes } from '../../shared/src/notes.js';
+import type { Note } from '../../shared/src/notes.js';
+import type { NoteOp } from '@collab/shared';
 import type {
   ChatMessage,
   ClientMessage,
   Pattern,
   PresenceUser,
+  PublicRoomState,
   RoomState,
   ServerMessage,
   Snapshot,
+  Track,
   TransportState,
 } from '@collab/shared';
 import { createDefaultPattern, createDefaultTransport } from '@collab/shared';
@@ -38,15 +44,148 @@ interface Room {
   state: RoomState;
   /** connId -> presence user */
   members: Map<string, PresenceUser>;
+  /** Persistent owner identity. Kept separate from the client-visible room state. */
+  creatorId: string;
 }
 
 const USER_COLORS = ['#f472b6', '#60a5fa', '#34d399', '#fbbf24', '#a78bfa', '#fb923c', '#22d3ee'];
+const SYNTH_VOICES = new Set(['sub', 'lead', 'pluck', 'pad', 'bass', 'arp']);
 
-/** Resize an array to `len`, padding with `fill` or truncating. */
-function resizeArray<T>(arr: T[], len: number, fill: T): T[] {
-  if (arr.length === len) return arr;
-  if (arr.length < len) return [...arr, ...Array.from({ length: len - arr.length }, () => fill)];
-  return arr.slice(0, len);
+function publicRoom(state: RoomState): PublicRoomState {
+  const { password: _password, ...publicState } = structuredClone(state);
+  return publicState;
+}
+
+function validateAutomationLane(lane: unknown, steps: number): string | null {
+  if (!lane || typeof lane !== 'object') return 'Malformed automation lane';
+  const value = lane as { id?: unknown; param?: unknown; points?: unknown };
+  if (typeof value.id !== 'string' || !value.id) return 'Malformed automation lane id';
+  if (value.param !== 'cutoff' && value.param !== 'pitch' && value.param !== 'gain') return 'Unknown automation parameter';
+  if (!Array.isArray(value.points)) return 'Malformed automation points';
+  let previousStep = -Infinity;
+  for (const point of value.points) {
+    if (!point || typeof point !== 'object') return 'Malformed automation point';
+    const p = point as { step?: unknown; value?: unknown };
+    if (typeof p.step !== 'number' || !Number.isFinite(p.step) || p.step < 0 || p.step >= steps) {
+      return 'Automation point step out of range';
+    }
+    if (p.step < previousStep) return 'Automation points must be sorted';
+    previousStep = p.step;
+    if (typeof p.value !== 'number' || !Number.isFinite(p.value) || p.value < 0 || p.value > 1) {
+      return 'Automation point value out of range';
+    }
+  }
+  return null;
+}
+
+function validateTrackShape(track: unknown): string | null {
+  if (!track || typeof track !== 'object') return 'Malformed track';
+  const value = track as Record<string, unknown>;
+  if (typeof value.id !== 'string' || !value.id) return 'Malformed track id';
+  if (typeof value.name !== 'string' || value.name.length > 200) return 'Malformed track name';
+  if (value.kind !== 'synth' && value.kind !== 'drum' && value.kind !== 'drumKit' && value.kind !== 'piano') return 'Unknown track kind';
+  if (typeof value.voice !== 'string' || !SYNTH_VOICES.has(value.voice)) return 'Malformed track voice';
+  if (!Number.isInteger(value.note) || (value.note as number) < PIANO_MIN_NOTE || (value.note as number) > PIANO_MAX_NOTE) {
+    return 'Track note out of range';
+  }
+  if (!Array.isArray(value.notes) || !Array.isArray(value.automation)) return 'Malformed track arrays';
+  if (typeof value.defaultVelocity !== 'number' || !Number.isFinite(value.defaultVelocity) || value.defaultVelocity < 0 || value.defaultVelocity > 1) {
+    return 'Track default velocity out of range';
+  }
+  if (typeof value.muted !== 'boolean' || typeof value.volume !== 'number' || !Number.isFinite(value.volume) || value.volume < 0 || value.volume > 1) {
+    return 'Malformed track metadata';
+  }
+  return null;
+}
+
+function validateTrackContent(track: Track, steps: number): string | null {
+  for (const lane of track.automation) {
+    const error = validateAutomationLane(lane, steps);
+    if (error) return error;
+  }
+  if (track.fx) {
+    if (!Array.isArray(track.fx.instances) || track.fx.instances.length > MAX_FX_PER_TRACK) return 'Malformed effects rack';
+    const ids = new Set<string>();
+    for (const inst of track.fx.instances) {
+      if (!inst || typeof inst.id !== 'string' || ids.has(inst.id)) return 'Malformed effect instance';
+      ids.add(inst.id);
+      const error = validateFxParams(inst.type, inst.params);
+      if (error) return error;
+    }
+  }
+  return null;
+}
+
+/**
+ * Check a note op's fields against the pattern before it is applied.
+ *
+ * The mutators clamp rather than reject, which is right for a local drag but wrong
+ * for untrusted input — a client that sends garbage should hear about it instead of
+ * silently getting a different note than it asked for. Returns null when the op is
+ * acceptable, otherwise the error to send back.
+ */
+function validateNoteOp(mut: NoteOp, steps: number): { code: string; message: string } | null {
+  const inRange = (step: number) => Number.isInteger(step) && step >= 0 && step < steps;
+
+  switch (mut.op) {
+    case 'place': {
+      const n = mut.note;
+      if (!n || typeof n !== 'object') return { code: 'bad_note', message: 'Missing note' };
+      if (!Number.isInteger(n.pitch) || n.pitch < PIANO_MIN_NOTE || n.pitch > PIANO_MAX_NOTE) {
+        return { code: 'bad_note', message: `Pitch ${n.pitch} out of range` };
+      }
+      if (!inRange(n.startStep)) return { code: 'bad_step', message: 'Start step out of range' };
+      if (!Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN) {
+        return { code: 'bad_note_len', message: `Note length ${n.len} out of range` };
+      }
+      if (n.startStep + n.len > steps) return { code: 'bad_note_len', message: 'Note runs past the pattern end' };
+      if (!(typeof n.velocity === 'number' && n.velocity >= 0 && n.velocity <= 1)) {
+        return { code: 'bad_velocity', message: 'Velocity must be between 0 and 1' };
+      }
+      return null;
+    }
+    case 'move':
+      if (typeof mut.id !== 'string' || !mut.id) return { code: 'bad_note', message: 'Malformed note id' };
+      if (!inRange(mut.startStep)) return { code: 'bad_step', message: 'Start step out of range' };
+      return null;
+    case 'resize':
+      if (typeof mut.id !== 'string' || !mut.id) return { code: 'bad_note', message: 'Malformed note id' };
+      if (!Number.isInteger(mut.len) || mut.len < 1 || mut.len > MAX_NOTE_LEN) {
+        return { code: 'bad_note_len', message: `Note length ${mut.len} out of range` };
+      }
+      return null;
+    case 'delete':
+      if (typeof mut.id !== 'string' || !mut.id) return { code: 'bad_note', message: 'Malformed note id' };
+      return null;
+    case 'velocity':
+      if (typeof mut.id !== 'string' || !mut.id) return { code: 'bad_note', message: 'Malformed note id' };
+      if (mut.op === 'velocity' && !(typeof mut.velocity === 'number' && mut.velocity >= 0 && mut.velocity <= 1)) {
+        return { code: 'bad_velocity', message: 'Velocity must be between 0 and 1' };
+      }
+      return null;
+    case 'replace': {
+      if (!Array.isArray(mut.notes)) return { code: 'bad_notes', message: 'Notes must be an array' };
+      if (mut.notes.length > MAX_CHORD_SIZE * 64) {
+        return { code: 'chord_too_large', message: 'Note list is unreasonably large' };
+      }
+      for (const n of mut.notes as Note[]) {
+        if (!n || typeof n !== 'object') return { code: 'bad_note', message: 'Malformed note' };
+        if (typeof n.id !== 'string' || !n.id) return { code: 'bad_note', message: 'Malformed note id' };
+        if (!Number.isInteger(n.pitch) || n.pitch < PIANO_MIN_NOTE || n.pitch > PIANO_MAX_NOTE) {
+          return { code: 'bad_note', message: `Pitch ${n.pitch} out of range` };
+        }
+        if (!inRange(n.startStep) || !Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN || n.startStep + n.len > steps) {
+          return { code: 'bad_note', message: 'Note span out of range' };
+        }
+        if (typeof n.velocity !== 'number' || !Number.isFinite(n.velocity) || n.velocity < 0 || n.velocity > 1) {
+          return { code: 'bad_velocity', message: 'Velocity must be between 0 and 1' };
+        }
+      }
+      return null;
+    }
+    default:
+      return { code: 'bad_note_op', message: 'Unknown note op' };
+  }
 }
 
 export class RoomManager {
@@ -63,7 +202,9 @@ export class RoomManager {
     const timer = setTimeout(() => {
       const room = this.rooms.get(roomId);
       if (room) {
-        void this.store.saveRoom(room.state);
+        void this.store.saveRoom(room.state).catch((error) => {
+          console.error(`[collab-server] failed to save room ${roomId}`, error);
+        });
       }
       this.saveTimers.delete(roomId);
     }, 500);
@@ -89,7 +230,14 @@ export class RoomManager {
    * it, or null if the join was rejected (e.g. bad payload).
    */
   async join(conn: ClientConn, roomId: string, user: { id: string; name: string }, password?: string): Promise<PresenceUser | null> {
-    if (!roomId || !user?.id) return null;
+    if (typeof roomId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(roomId) || typeof user?.id !== 'string' || !user.id || user.id.length > 128) {
+      this.error(conn, 'bad_join', 'Invalid room or user id');
+      return null;
+    }
+    if (typeof user.name !== 'string' || user.name.length > 80) {
+      this.error(conn, 'bad_join', 'Invalid user name');
+      return null;
+    }
 
     let room = this.rooms.get(roomId);
     if (!room) {
@@ -108,7 +256,7 @@ export class RoomManager {
         state = freshRoom(roomId, pattern, transport);
       }
 
-      room = { state, members: new Map() };
+      room = { state, members: new Map(), creatorId: user.id };
       this.rooms.set(roomId, room);
     }
 
@@ -133,7 +281,7 @@ export class RoomManager {
     room.members.set(conn.id, presence);
 
     // Full sync to the joining client, roster update to everyone else.
-    conn.send({ type: 'room.sync', payload: { room: room.state, users: this.roster(room) } });
+    conn.send({ type: 'room.sync', payload: { room: publicRoom(room.state), users: this.roster(room) } });
     this.broadcast(roomId, {
       type: 'presence.update',
       payload: { users: this.roster(room) },
@@ -149,9 +297,9 @@ export class RoomManager {
         this.broadcast(roomId, { type: 'presence.update', payload: { users: this.roster(room) } });
         if (room.members.size === 0) {
           // Flush any pending save, then remove from memory. The file persists on disk.
-          void this.flushSave(roomId).then(() => {
-            this.rooms.delete(roomId);
-          });
+          void this.flushSave(roomId)
+            .then(() => this.rooms.delete(roomId))
+            .catch((error) => console.error(`[collab-server] failed to flush room ${roomId}`, error));
         }
         return roomId;
       }
@@ -168,9 +316,7 @@ export class RoomManager {
 
     switch (msg.type) {
       case 'room.password': {
-        // Only allow the first user (room creator) to set/change password
-        const members = [...room.members.values()];
-        if (members.length === 0 || members[0]!.id !== by) {
+        if (room.creatorId !== by) {
           return this.error(conn, 'not_creator', 'Only the room creator can set the password');
         }
 
@@ -178,118 +324,53 @@ export class RoomManager {
           // Remove password
           delete room.state.password;
         } else {
+          if (typeof msg.payload.password !== 'string' || msg.payload.password.length < 1 || msg.payload.password.length > 128) {
+            return this.error(conn, 'bad_password', 'Password must be between 1 and 128 characters');
+          }
           // Hash and store new password
           room.state.password = bcrypt.hashSync(msg.payload.password, 10);
         }
 
         room.state.version++;
         this.scheduleSave(roomId);
-        // Broadcast updated state to all members (including password status)
-        this.broadcast(roomId, { type: 'room.state', payload: { room: structuredClone(room.state), version: room.state.version } });
+        this.broadcast(roomId, { type: 'room.state', payload: { room: publicRoom(room.state), version: room.state.version } });
         break;
       }
 
-      case 'step.toggle': {
+      case 'note.mutate': {
         const pattern = getCurrentPattern(room.state);
         const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
         if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
-        const idx = msg.payload.step;
-        if (idx < 0 || idx >= track.steps.length) return this.error(conn, 'bad_step', 'Step out of range');
-        track.steps[idx] = msg.payload.on ?? !track.steps[idx];
-        room.state.version++;
-        this.scheduleSave(roomId);
-        this.broadcast(roomId, {
-          type: 'step.toggle',
-          payload: { ...msg.payload, version: room.state.version, by },
-        });
-        break;
-      }
+        const steps = totalSteps(pattern);
+        const mut = msg.payload.mut;
+        if (!mut || typeof mut !== 'object' || !('op' in mut)) return this.error(conn, 'bad_note_op', 'Missing note op');
 
-      case 'velocity.set': {
-        const pattern = getCurrentPattern(room.state);
-        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
-        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
-        const idx = msg.payload.step;
-        if (idx < 0 || idx >= track.velocities.length) return this.error(conn, 'bad_step', 'Step out of range');
-        track.velocities[idx] = Math.min(1, Math.max(0, msg.payload.velocity));
-        room.state.version++;
-        this.scheduleSave(roomId);
-        this.broadcast(roomId, {
-          type: 'velocity.set',
-          payload: { ...msg.payload, version: room.state.version, by },
-        });
-        break;
-      }
+        // Validate the op's own fields before touching state, so a malformed frame is
+        // rejected rather than partially applied.
+        const reject = validateNoteOp(mut, steps);
+        if (reject) return this.error(conn, reject.code, reject.message);
 
-      case 'note.set': {
-        const pattern = getCurrentPattern(room.state);
-        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
-        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
-        if (track.kind !== 'piano') return this.error(conn, 'bad_track_kind', `Track ${track.id} is not a piano track`);
-        const idx = msg.payload.step;
-        if (idx < 0 || idx >= track.steps.length) return this.error(conn, 'bad_step', 'Step out of range');
-        const notes = msg.payload.notes;
-        if (!Array.isArray(notes)) return this.error(conn, 'bad_notes', 'Notes must be an array');
-        if (notes.length > MAX_CHORD_SIZE) return this.error(conn, 'chord_too_large', `Chord exceeds ${MAX_CHORD_SIZE} notes`);
-        for (const n of notes) {
-          if (!Number.isInteger(n.note) || n.note < PIANO_MIN_NOTE || n.note > PIANO_MAX_NOTE) {
-            return this.error(conn, 'bad_note', `Note ${n.note} out of piano range`);
-          }
-          // Absent len = a single step (notes saved before durations existed).
-          if (n.len === undefined) n.len = 1;
-          else if (!Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN) {
-            return this.error(conn, 'bad_note_len', `Note length ${n.len} out of range`);
-          }
-          // Reject rather than clamp: a note hanging off the end would leave the
-          // mirror lit past the last step.
-          if (idx + n.len > track.steps.length) {
-            return this.error(conn, 'bad_note_len', 'Note extends past the pattern');
-          }
-          n.velocity = Math.min(1, Math.max(0, n.velocity));
+        // Apply through the same pure mutator every client uses — one implementation
+        // means the two sides cannot drift.
+        const next = applyNoteOp(track.notes ?? [], mut, steps);
+
+        // The mutators claim pitch rows, so an overlap here would mean a bug in them
+        // rather than bad input. Assert it anyway: silent corruption is what this whole
+        // redesign exists to end, and a loud rejection turns any future regression into
+        // a visible error instead of a room that looks fine but plays wrong.
+        const overlaps = findPitchOverlaps(next);
+        if (overlaps.length > 0) {
+          return this.error(conn, 'note_overlap', `Resulting notes overlap on pitch ${overlaps[0][0].pitch}`);
         }
-        applyStepNotes(track, idx, notes);
-        room.state.version++;
-        this.scheduleSave(roomId);
-        this.broadcast(roomId, {
-          type: 'note.set',
-          payload: { ...msg.payload, version: room.state.version, by },
-        });
-        break;
-      }
 
-      case 'note.set.batch': {
-        const pattern = getCurrentPattern(room.state);
-        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
-        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
-        if (track.kind !== 'piano') return this.error(conn, 'bad_track_kind', `Track ${track.id} is not a piano track`);
-        const changes = msg.payload.changes;
-        if (!Array.isArray(changes) || changes.length === 0) return this.error(conn, 'bad_notes', 'Changes must be a non-empty array');
-        for (const c of changes) {
-          if (!Number.isInteger(c.step) || c.step < 0 || c.step >= track.steps.length) {
-            return this.error(conn, 'bad_step', 'Step out of range');
-          }
-          if (!Array.isArray(c.notes)) return this.error(conn, 'bad_notes', 'Notes must be an array');
-          if (c.notes.length > MAX_CHORD_SIZE) return this.error(conn, 'chord_too_large', `Chord exceeds ${MAX_CHORD_SIZE} notes`);
-          for (const n of c.notes) {
-            if (!Number.isInteger(n.note) || n.note < PIANO_MIN_NOTE || n.note > PIANO_MAX_NOTE) {
-              return this.error(conn, 'bad_note', `Note ${n.note} out of piano range`);
-            }
-            if (n.len === undefined) n.len = 1;
-            else if (!Number.isInteger(n.len) || n.len < 1 || n.len > MAX_NOTE_LEN) {
-              return this.error(conn, 'bad_note_len', `Note length ${n.len} out of range`);
-            }
-            if (c.step + n.len > track.steps.length) {
-              return this.error(conn, 'bad_note_len', 'Note extends past the pattern');
-            }
-            n.velocity = Math.min(1, Math.max(0, n.velocity));
-          }
-        }
-        applyStepNotesBatch(track, changes);
+        track.notes = next;
         room.state.version++;
         this.scheduleSave(roomId);
+        // Broadcast a clone: sending the live array would let a receiver mutate state
+        // the server still considers authoritative.
         this.broadcast(roomId, {
-          type: 'note.set.batch',
-          payload: { ...msg.payload, version: room.state.version, by },
+          type: 'note.mutate',
+          payload: { trackId: msg.payload.trackId, mut: structuredClone(mut), version: room.state.version, by },
         });
         break;
       }
@@ -299,6 +380,8 @@ export class RoomManager {
         const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
         if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
         const lane = msg.payload.lane;
+        const laneError = validateAutomationLane(lane, totalSteps(pattern));
+        if (laneError) return this.error(conn, 'bad_automation', laneError);
         const existing = track.automation.findIndex((l) => l.param === lane.param);
         if (existing >= 0) track.automation[existing] = lane;
         else track.automation.push(lane);
@@ -313,14 +396,65 @@ export class RoomManager {
 
       case 'transport.update': {
         const t = room.state.transport;
-        if (msg.payload.playing !== undefined) t.playing = msg.payload.playing;
-        if (msg.payload.bpm !== undefined) t.bpm = Math.min(240, Math.max(40, msg.payload.bpm));
+        if (msg.payload.playing !== undefined) {
+          if (typeof msg.payload.playing !== 'boolean') return this.error(conn, 'bad_transport', 'Playing must be boolean');
+          t.playing = msg.payload.playing;
+        }
+        if (msg.payload.bpm !== undefined) {
+          if (typeof msg.payload.bpm !== 'number' || !Number.isFinite(msg.payload.bpm)) {
+            return this.error(conn, 'bad_transport', 'BPM must be finite');
+          }
+          t.bpm = Math.min(240, Math.max(40, msg.payload.bpm));
+        }
         if (msg.payload.position !== undefined) {
+          if (typeof msg.payload.position !== 'number' || !Number.isFinite(msg.payload.position) || msg.payload.position < 0) {
+            return this.error(conn, 'bad_transport', 'Position must be a non-negative finite number');
+          }
           t.position = msg.payload.position;
           t.anchoredAt = Date.now(); // re-anchor so peers resync their clocks
         }
-        if (msg.payload.mode !== undefined) t.mode = msg.payload.mode;
-        if (msg.payload.currentPatternIndex !== undefined) t.currentPatternIndex = msg.payload.currentPatternIndex;
+        if (msg.payload.mode !== undefined) {
+          if (msg.payload.mode !== 'loop' && msg.payload.mode !== 'song') return this.error(conn, 'bad_transport', 'Invalid playback mode');
+          t.mode = msg.payload.mode;
+        }
+        if (msg.payload.currentPatternIndex !== undefined) {
+          if (!Number.isInteger(msg.payload.currentPatternIndex) || msg.payload.currentPatternIndex < 0 || msg.payload.currentPatternIndex >= room.state.songOrder.length) {
+            return this.error(conn, 'bad_transport', 'Pattern index out of range');
+          }
+          t.currentPatternIndex = msg.payload.currentPatternIndex;
+        }
+        if (msg.payload.loopRange !== undefined) {
+          if (msg.payload.loopRange === null) {
+            delete t.loopRange;
+          } else {
+            const range = msg.payload.loopRange;
+            const steps = totalSteps(getCurrentPattern(room.state));
+            if (!range || typeof range.start !== 'number' || typeof range.end !== 'number' ||
+                !Number.isFinite(range.start) || !Number.isFinite(range.end) ||
+                range.start < 0 || range.end > steps || range.end <= range.start) {
+              return this.error(conn, 'bad_transport', 'Invalid loop range');
+            }
+            t.loopRange = { start: range.start, end: range.end };
+            t.position = range.start;
+            t.anchoredAt = Date.now();
+          }
+        }
+        if (msg.payload.locators !== undefined) {
+          if (!Array.isArray(msg.payload.locators)) return this.error(conn, 'bad_transport', 'Invalid locators');
+          const steps = totalSteps(getCurrentPattern(room.state));
+          const seen = new Set<string>();
+          const locators = msg.payload.locators.map((locator) => {
+            if (!locator || typeof locator.id !== 'string' || !locator.id || seen.has(locator.id) ||
+                typeof locator.name !== 'string' || locator.name.length > 80 ||
+                typeof locator.position !== 'number' || !Number.isFinite(locator.position) ||
+                locator.position < 0 || locator.position >= steps) {
+              throw new Error('invalid locator');
+            }
+            seen.add(locator.id);
+            return { id: locator.id, name: locator.name, position: locator.position };
+          });
+          t.locators = locators;
+        }
         room.state.version++;
         this.scheduleSave(roomId);
         this.broadcast(roomId, { type: 'transport.update', payload: { transport: { ...t }, version: room.state.version, by } });
@@ -331,40 +465,115 @@ export class RoomManager {
         const pattern = getCurrentPattern(room.state);
         const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
         if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
-        if (msg.payload.muted !== undefined) track.muted = msg.payload.muted;
-        if (msg.payload.volume !== undefined) track.volume = Math.min(1, Math.max(0, msg.payload.volume));
-        if (msg.payload.name !== undefined) track.name = msg.payload.name;
+        if (msg.payload.muted !== undefined) {
+          if (typeof msg.payload.muted !== 'boolean') return this.error(conn, 'bad_track', 'Muted must be boolean');
+          track.muted = msg.payload.muted;
+        }
+        if (msg.payload.solo !== undefined) {
+          if (typeof msg.payload.solo !== 'boolean') return this.error(conn, 'bad_track', 'Solo must be boolean');
+          track.solo = msg.payload.solo;
+        }
+        if (msg.payload.color !== undefined) {
+          // null clears the color; a string sets it (bounded length to keep the
+          // broadcast payload small).
+          if (msg.payload.color === null) {
+            track.color = undefined;
+          } else if (typeof msg.payload.color !== 'string' || msg.payload.color.length > 32) {
+            return this.error(conn, 'bad_track', 'Invalid color');
+          } else {
+            track.color = msg.payload.color;
+          }
+        }
+        if (msg.payload.volume !== undefined) {
+          if (typeof msg.payload.volume !== 'number' || !Number.isFinite(msg.payload.volume)) {
+            return this.error(conn, 'bad_track', 'Volume must be finite');
+          }
+          track.volume = Math.min(1, Math.max(0, msg.payload.volume));
+        }
+        if (msg.payload.name !== undefined) {
+          if (typeof msg.payload.name !== 'string' || msg.payload.name.length > 200) return this.error(conn, 'bad_track', 'Invalid track name');
+          track.name = msg.payload.name;
+        }
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'track.meta', payload: { ...msg.payload, version: room.state.version, by } });
+        // Rebuild the broadcast from validated fields only — spreading msg.payload
+        // raw would leak unknown keys to every client.
+        this.broadcast(roomId, { type: 'track.meta', payload: { trackId: track.id, muted: track.muted, solo: track.solo, color: track.color, volume: track.volume, name: track.name, version: room.state.version, by } });
+        break;
+      }
+
+      case 'track.fx': {
+        const pattern = getCurrentPattern(room.state);
+        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
+        // Validate the fx config's own fields before touching state — same policy as
+        // note ops: a malformed frame is rejected, not silently clamped into a
+        // different sound than the client asked for.
+        const fx = msg.payload.fx;
+        if (!fx || typeof fx !== 'object' || !Array.isArray(fx.instances)) {
+          return this.error(conn, 'bad_fx', 'Missing fx instances');
+        }
+        if (fx.instances.length > MAX_FX_PER_TRACK) {
+          return this.error(conn, 'bad_fx', `Too many effects (${fx.instances.length} > ${MAX_FX_PER_TRACK})`);
+        }
+        const seenIds = new Set<string>();
+        for (const inst of fx.instances) {
+          if (!inst || typeof inst !== 'object' || typeof inst.id !== 'string' || typeof inst.type !== 'string') {
+            return this.error(conn, 'bad_fx', 'Malformed effect instance');
+          }
+          if (seenIds.has(inst.id)) return this.error(conn, 'bad_fx', `Duplicate effect id ${inst.id}`);
+          seenIds.add(inst.id);
+          const err = validateFxParams(inst.type, inst.params);
+          if (err) return this.error(conn, 'bad_fx', err);
+        }
+        track.fx = fx;
+        room.state.version++;
+        this.scheduleSave(roomId);
+        this.broadcast(roomId, { type: 'track.fx', payload: { trackId: msg.payload.trackId, fx: structuredClone(fx), version: room.state.version, by } });
+        break;
+      }
+
+      case 'track.settings': {
+        const pattern = getCurrentPattern(room.state);
+        const track = pattern.tracks.find((t) => t.id === msg.payload.trackId);
+        if (!track) return this.error(conn, 'unknown_track', `No track ${msg.payload.trackId}`);
+        const s = msg.payload.settings;
+        if (s === null) {
+          delete track.automationSettings;
+        } else {
+          if (!s || typeof s !== 'object' || typeof s.enabled !== 'boolean') {
+            return this.error(conn, 'bad_settings', 'Malformed automation settings');
+          }
+          const validRes: SnapResolution[] = ['off', '16th', '8th', 'quarter'];
+          if (!validRes.includes(s.resolution)) {
+            return this.error(conn, 'bad_settings', `Unknown snap resolution ${s.resolution}`);
+          }
+          track.automationSettings = { enabled: s.enabled, resolution: s.resolution };
+        }
+        room.state.version++;
+        this.scheduleSave(roomId);
+        this.broadcast(roomId, { type: 'track.settings', payload: { trackId: msg.payload.trackId, settings: s === null ? null : { ...s }, version: room.state.version, by } });
         break;
       }
 
       case 'track.add': {
         const track = msg.payload.track;
-        // Basic shape validation — reject malformed tracks from buggy/malicious clients.
-        if (!track || typeof track.id !== 'string' || !Array.isArray(track.steps) || !Array.isArray(track.velocities)) {
-          return this.error(conn, 'bad_track', 'Invalid track payload');
-        }
-        // Resize steps to match current pattern length (client may have sent a different size).
+        const trackError = validateTrackShape(track);
+        if (trackError) return this.error(conn, 'bad_track', trackError);
         const pattern = getCurrentPattern(room.state);
-        const expectedSteps = pattern.bars * pattern.stepsPerBar;
-        if (track.steps.length !== expectedSteps) {
-          track.steps = resizeArray(track.steps, expectedSteps, false);
-          track.velocities = resizeArray(track.velocities, expectedSteps, 0.8);
-        }
-        // Pitched tracks: initialize/resize the notes array alongside steps.
-        if (track.kind === 'piano') {
-          track.notes = resizeArray(track.notes ?? [], expectedSteps, []);
-        }
         // Avoid id collisions.
         if (pattern.tracks.some((t) => t.id === track.id)) {
           return this.error(conn, 'duplicate_track', `Track ${track.id} already exists`);
         }
+        const contentError = validateTrackContent(track, totalSteps(pattern));
+        if (contentError) return this.error(conn, 'bad_track', contentError);
+        // Bring the incoming notes into range for THIS pattern: a client that built the
+        // track against a different bar count would otherwise add out-of-range notes.
+        normalizeTrack(track, totalSteps(pattern));
         pattern.tracks.push(track);
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'track.added', payload: { track, version: room.state.version, by } });
+        this.broadcast(roomId, { type: 'track.added', payload: { track: structuredClone(track), version: room.state.version, by } });
         break;
       }
 
@@ -381,76 +590,28 @@ export class RoomManager {
 
       case 'pattern.resize': {
         const pattern = getCurrentPattern(room.state);
+        if (typeof msg.payload.bars !== 'number' || !Number.isFinite(msg.payload.bars)) {
+          return this.error(conn, 'bad_pattern', 'Bars must be finite');
+        }
         const bars = Math.min(16, Math.max(1, Math.round(msg.payload.bars)));
-        // Grid resolution may change at the same time (16 ↔ 32 steps per bar).
-        const requestedRes = msg.payload.stepsPerBar;
-        const stepsPerBar = requestedRes === 32 || requestedRes === 16 ? requestedRes : pattern.stepsPerBar;
-        if (bars === pattern.bars && stepsPerBar === pattern.stepsPerBar) break;
+        // Grid resolution may change at the same time (16 <-> 32 steps per bar).
+        const stepsPerBar = 64;
+        const validSnap: SnapResolution[] = ['off', '64th', '32nd', '16th', '8th', 'quarter'];
+        const previousSnap = pattern.snapResolution;
+        if (msg.payload.snapResolution !== undefined) {
+          if (!validSnap.includes(msg.payload.snapResolution)) return this.error(conn, 'bad_pattern', 'Invalid snap resolution');
+          pattern.snapResolution = msg.payload.snapResolution;
+        }
+        if (bars === pattern.bars && stepsPerBar === pattern.stepsPerBar && previousSnap === pattern.snapResolution) break;
 
         const oldStepsPerBar = pattern.stepsPerBar;
         pattern.bars = bars;
         pattern.stepsPerBar = stepsPerBar;
         const newLen = bars * stepsPerBar;
         for (const track of pattern.tracks) {
-          const prevLen = track.steps.length;
-          if (stepsPerBar !== oldStepsPerBar && stepsPerBar > oldStepsPerBar) {
-            // Upsample: insert empty steps between existing ones so placements
-            // land on the same musical positions. Note lengths stretch by the
-            // same ratio, so a held note keeps covering the same span.
-            const ratio = stepsPerBar / oldStepsPerBar;
-            const newSteps: boolean[] = [];
-            const newVels: number[] = [];
-            const newNotes: StepNote[][] = [];
-            for (let i = 0; i < prevLen; i++) {
-              newSteps.push(track.steps[i]!);
-              newVels.push(track.velocities[i] ?? 0.8);
-              newNotes.push(resampleNotes(track.notes?.[i] ?? [], ratio));
-              for (let j = 1; j < ratio; j++) {
-                newSteps.push(false);
-                newVels.push(0.8);
-                newNotes.push([]);
-              }
-            }
-            track.steps = resizeArray(newSteps, newLen, false);
-            track.velocities = resizeArray(newVels, newLen, 0.8);
-            if (track.kind === 'piano') {
-              track.notes = resizeNotes(newNotes, newLen);
-            }
-          } else if (stepsPerBar !== oldStepsPerBar) {
-            // Downsample: a new step is active if any source step in its range was.
-            const ratio = oldStepsPerBar / stepsPerBar;
-            const newSteps: boolean[] = [];
-            const newVels: number[] = [];
-            const newNotes: StepNote[][] = [];
-            for (let i = 0; i < newLen; i++) {
-              let isActive = false;
-              let totalVel = 0;
-              let count = 0;
-              const source: StepNote[][] = [];
-              for (let j = i * ratio; j < Math.min((i + 1) * ratio, prevLen); j++) {
-                if (track.steps[j]) isActive = true;
-                totalVel += track.velocities[j] ?? 0.8;
-                count++;
-                source.push(track.notes?.[j] ?? []);
-              }
-              newSteps.push(isActive);
-              newVels.push(count > 0 ? totalVel / count : 0.8);
-              // Coarser steps are longer, so lengths shrink to match the grid.
-              newNotes.push(mergeNotes(source).map((n) => ({ ...n, len: Math.max(1, Math.round(noteLen(n) / ratio)) })));
-            }
-            track.steps = newSteps;
-            track.velocities = newVels;
-            if (track.kind === 'piano') {
-              track.notes = resizeNotes(newNotes, newLen);
-            }
-          } else {
-            // Bars-only change: truncate or pad, clipping notes that hang off the end.
-            track.steps = resizeArray(track.steps, newLen, false);
-            track.velocities = resizeArray(track.velocities, newLen, 0.8);
-            if (track.kind === 'piano') {
-              track.notes = resizeNotes(track.notes ?? [], newLen);
-            }
-          }
+          // One shared implementation, so the server and clients cannot disagree about
+          // what a resolution change does to a note's position or length.
+          track.notes = resizePatternNotes(track.notes ?? [], oldStepsPerBar, stepsPerBar, newLen);
           // Clamp automation points to the new length.
           for (const lane of track.automation) {
             lane.points = lane.points.filter((p) => p.step < newLen);
@@ -463,8 +624,19 @@ export class RoomManager {
       }
 
       case 'pattern.reordered': {
-        if (!Array.isArray(msg.payload.tracks)) return;
+        if (!Array.isArray(msg.payload.tracks)) return this.error(conn, 'bad_pattern', 'Tracks must be an array');
+        const seenIds = new Set<string>();
+        for (const track of msg.payload.tracks) {
+          const trackError = validateTrackShape(track);
+          if (trackError) return this.error(conn, 'bad_track', trackError);
+          if (seenIds.has(track.id)) return this.error(conn, 'bad_track', `Duplicate track id ${track.id}`);
+          seenIds.add(track.id);
+        }
         const pattern = getCurrentPattern(room.state);
+        const existingIds = new Set(pattern.tracks.map((t) => t.id));
+        if (seenIds.size !== existingIds.size || [...seenIds].some((id) => !existingIds.has(id))) {
+          return this.error(conn, 'bad_track', 'Reordered tracks do not match the pattern');
+        }
         pattern.tracks = msg.payload.tracks;
         room.state.version++;
         this.scheduleSave(roomId);
@@ -477,15 +649,27 @@ export class RoomManager {
         if (!pattern || typeof pattern.id !== 'string' || !Array.isArray(pattern.tracks)) {
           return this.error(conn, 'bad_pattern', 'Invalid pattern payload');
         }
+        if (pattern.tracks.length > 64) return this.error(conn, 'bad_pattern', 'Too many tracks');
         // Avoid id collisions.
         if (room.state.patterns.some((p) => p.id === pattern.id)) {
           return this.error(conn, 'duplicate_pattern', `Pattern ${pattern.id} already exists`);
+        }
+        // Normalize every track: a client-built pattern may carry stale notes from a
+        // copied track, out-of-range steps, or missing defaultVelocity. Same guarantee
+        // as load and snapshot restore — no code path has to remember to do it.
+        const steps = totalSteps(pattern);
+        for (const track of pattern.tracks) {
+          const trackError = validateTrackShape(track);
+          if (trackError) return this.error(conn, 'bad_track', trackError);
+          const contentError = validateTrackContent(track, steps);
+          if (contentError) return this.error(conn, 'bad_track', contentError);
+          normalizeTrack(track, steps);
         }
         room.state.patterns.push(pattern);
         room.state.songOrder.push(pattern.id);
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'room.state', payload: { room: structuredClone(room.state), version: room.state.version } });
+        this.broadcast(roomId, { type: 'room.state', payload: { room: publicRoom(room.state), version: room.state.version } });
         break;
       }
 
@@ -503,31 +687,38 @@ export class RoomManager {
         if (songIdx >= 0) room.state.songOrder.splice(songIdx, 1);
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'room.state', payload: { room: structuredClone(room.state), version: room.state.version } });
+        this.broadcast(roomId, { type: 'room.state', payload: { room: publicRoom(room.state), version: room.state.version } });
         break;
       }
 
       case 'song.reorder': {
-        if (!Array.isArray(msg.payload.songOrder)) return;
+        if (!Array.isArray(msg.payload.songOrder)) return this.error(conn, 'bad_pattern', 'Song order must be an array');
         // Validate that all IDs in songOrder exist.
         const validIds = new Set(room.state.patterns.map((p) => p.id));
+        const seen = new Set<string>();
         for (const id of msg.payload.songOrder) {
           if (!validIds.has(id)) return this.error(conn, 'unknown_pattern', `Pattern ${id} not found`);
+          if (seen.has(id)) return this.error(conn, 'bad_pattern', `Duplicate pattern ${id}`);
+          seen.add(id);
         }
+        if (seen.size !== validIds.size) return this.error(conn, 'bad_pattern', 'Song order must contain every pattern');
         room.state.songOrder = msg.payload.songOrder;
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'room.state', payload: { room: structuredClone(room.state), version: room.state.version } });
+        this.broadcast(roomId, { type: 'room.state', payload: { room: publicRoom(room.state), version: room.state.version } });
         break;
       }
 
       case 'pattern.rename': {
         const pattern = room.state.patterns.find((p) => p.id === msg.payload.patternId);
         if (!pattern) return this.error(conn, 'unknown_pattern', `No pattern ${msg.payload.patternId}`);
+        if (typeof msg.payload.name !== 'string' || msg.payload.name.trim().length === 0 || msg.payload.name.length > 200) {
+          return this.error(conn, 'bad_pattern', 'Invalid pattern name');
+        }
         pattern.name = msg.payload.name;
         room.state.version++;
         this.scheduleSave(roomId);
-        this.broadcast(roomId, { type: 'room.state', payload: { room: structuredClone(room.state), version: room.state.version } });
+        this.broadcast(roomId, { type: 'room.state', payload: { room: publicRoom(room.state), version: room.state.version } });
         break;
       }
 
@@ -540,6 +731,14 @@ export class RoomManager {
         if (msg.payload.trackId === null || msg.payload.step === null) {
           delete member.cursor;
         } else {
+          if (typeof msg.payload.trackId !== 'string' || !msg.payload.trackId ||
+              typeof msg.payload.step !== 'number' || !Number.isFinite(msg.payload.step) || msg.payload.step < 0) {
+            return this.error(conn, 'bad_cursor', 'Invalid cursor');
+          }
+          const pattern = getCurrentPattern(room.state);
+          if (!pattern.tracks.some((track) => track.id === msg.payload.trackId) || msg.payload.step >= totalSteps(pattern)) {
+            return this.error(conn, 'bad_cursor', 'Cursor out of range');
+          }
           member.cursor = { trackId: msg.payload.trackId, step: msg.payload.step };
         }
 
@@ -588,15 +787,22 @@ export class RoomManager {
       }
 
       case 'snapshot.load': {
+        if (typeof msg.payload.snapshotId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(msg.payload.snapshotId)) {
+          return this.error(conn, 'bad_snapshot', 'Invalid snapshot id');
+        }
         const snap = await this.store.loadSnapshot(msg.payload.snapshotId);
         if (!snap) return this.error(conn, 'snapshot_not_found', `No snapshot ${msg.payload.snapshotId}`);
         // Load into the live room so everyone in it sees the change.
         const pattern = getCurrentPattern(room.state);
         Object.assign(pattern, structuredClone(snap.pattern));
+        // A snapshot may predate the current model or have been saved against a
+        // different bar count, so re-normalise every track rather than trusting it.
+        const steps = totalSteps(pattern);
+        for (const track of pattern.tracks) normalizeTrack(track, steps);
         room.state.transport = { ...room.state.transport, bpm: snap.transport.bpm, position: snap.transport.position, playing: false };
         room.state.version++;
         await this.store.saveRoom(room.state);
-        this.broadcast(roomId, { type: 'snapshot.loaded', payload: { room: room.state } });
+        this.broadcast(roomId, { type: 'snapshot.loaded', payload: { room: publicRoom(room.state) } });
         break;
       }
 
@@ -604,10 +810,19 @@ export class RoomManager {
       case 'leave':
         // Handled outside the message loop (connection lifecycle).
         break;
+
+      default:
+        // Unknown message type — a client built against an older protocol. Fail loudly:
+        // silently dropping frames here is what made "clicks do nothing" undebuggable,
+        // because a stale bundle's messages vanished with no reply at all.
+        this.error(conn, 'unknown_message', `Unsupported message type: ${(msg as { type?: string }).type ?? 'unknown'}`);
+        break;
     }
 
     // Persist lazily on mutation — cheap for memory store, the hook point for real DBs.
-    void this.store.saveRoom(room.state);
+    void this.store.saveRoom(room.state).catch((error) => {
+      console.error(`[collab-server] failed to save room ${roomId}`, error);
+    });
   }
 
   private roster(room: Room): PresenceUser[] {

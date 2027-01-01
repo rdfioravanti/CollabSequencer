@@ -13,21 +13,21 @@
  * The engine <-> React boundary: the engine is created in a ref and pushed
  * state via effects. Components receive it as a prop but only ever call its
  * methods — they never subscribe to it in render. The one exception is the
- * Playhead component inside StepGrid, which subscribes imperatively (see there).
+ * Playhead component inside Timeline, which subscribes imperatively (see there).
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SongList } from './components/SongList.js';
-import { ChatPanel } from './components/ChatPanel.js';
-import { totalSteps, getCurrentPattern } from '@collab/shared';
+import { totalSteps, getCurrentPattern, hasNotes } from '@collab/shared';
 import { SequencerEngine } from './audio/engine.js';
-import { StepGrid } from './components/StepGrid.js';
-import { PianoRoll } from './components/PianoRoll.js';
-import { AutomationEditor } from './components/AutomationEditor.js';
 import { TransportBar } from './components/TransportBar.js';
 import { PresenceBar } from './components/PresenceBar.js';
 import { ShareBar } from './components/ShareBar.js';
 import { LandingPage } from './components/LandingPage.js';
+import { DockLayout } from './components/layout/DockLayout.js';
+import { WindowContent } from './components/WindowContent.js';
+import type { WindowContentDeps } from './components/WindowContent.js';
+import { useWindowManager, WINDOW_TITLES, REOPENABLE_TYPES } from './state/useWindowManager.js';
+import type { WindowType } from './state/useWindowManager.js';
 import {
   getRoomCodeFromUrl,
   getOrCreateUserId,
@@ -38,10 +38,13 @@ import {
 } from './state/useRoom.js';
 
 export default function App() {
+  const popoutParams = new URLSearchParams(location.search);
+  const popoutType = popoutParams.get('popout') as WindowType | null;
+  const popoutTrackId = popoutParams.get('track');
   const userId = useRef(getOrCreateUserId()).current;
 
   // Gate state: null until the user has committed a name (+ room code).
-  const [userName, setUserName] = useState<string | null>(() => getStoredUserName());
+  const [userName, setUserName] = useState<string | null>(() => getStoredUserName() ?? popoutParams.get('popoutName'));
   const [roomCode, setRoomCode] = useState<string | null>(() => getRoomCodeFromUrl());
 
   // Engine lives in a ref: created once, survives re-renders, never touched
@@ -56,10 +59,15 @@ export default function App() {
   // Retrieve password from sessionStorage if available (set during room entry)
   const roomPassword = typeof window !== 'undefined' ? sessionStorage.getItem('collab-room-password') ?? undefined : undefined;
 
-  const { room, users, status, error: roomError, snapshotId, chatMessages, sendChat, toggleStep, setVelocity, setStepNotes, setTrackNotes, setAutomation, updateAutomationSettings, updateCursor, updateTransport, setTrackMeta, addTrack, removeTrack, resizePattern, changeResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
+  const { room, users, status, error: roomError, notice, snapshotId, chatMessages, sendChat, mutateNotes, setAutomation, updateAutomationSettings, updateCursor, updateTransport, setTrackMeta, setTrackFx, addTrack, removeTrack, resizePattern, changeSnapResolution, reorderTrack, saveSnapshot, loadSnapshot, addPattern, removePattern, reorderSong, renamePattern, undo, redo } =
     useRoom(roomCode ?? '', userId, userName ?? '', roomPassword);
 
-  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(() => popoutTrackId);
+  const windowManager = useWindowManager();
+  const [showWindowMenu, setShowWindowMenu] = useState(false);
+  const [followPlayhead, setFollowPlayhead] = useState(false);
+  // Piano-roll note selection, reported up so "Loop Selection" (L) can act on it.
+  const [noteSelection, setNoteSelection] = useState<{ trackId: string; ids: string[] }>({ trackId: '', ids: [] });
 
   // Helper for cycling through tracks with Tab/Shift+Tab
   const cycleTrack = useCallback((direction: number) => {
@@ -107,13 +115,77 @@ export default function App() {
 
   const handleSelectTrack = useCallback((trackId: string) => {
     setSelectedTrackId(trackId);
+    // Selection is per-track; drop the old one so "Loop Selection" can't act on
+    // a stale track's notes after switching.
+    setNoteSelection({ trackId: '', ids: [] });
   }, []);
+
+  // Open a window (from the Timeline context menu / dropdown). Track-scoped
+  // types also select the track so selection-following windows stay in sync.
+  const handleOpenWindow = useCallback((windowType: WindowType, trackId?: string) => {
+    if (trackId) setSelectedTrackId(trackId);
+    windowManager.openWindow(windowType, undefined, trackId);
+  }, [windowManager]);
+
+  // Build the deps object for WindowContent — all room callbacks in one place.
+  const windowContentDeps: WindowContentDeps = {
+    windows: windowManager.state.windows,
+    pattern,
+    selectedTrack,
+    steps,
+    engine: engine!, // non-null asserted — landing gate guarantees this
+    users,
+    currentUserId: userId,
+    chatMessages,
+    onAddTrack: addTrack,
+    onRemoveTrack: removeTrack,
+    onResizePattern: resizePattern,
+    onChangeSnapResolution: changeSnapResolution,
+    onUpdateCursor: updateCursor,
+    onSelectTrack: handleSelectTrack,
+    onMutateNotes: mutateNotes,
+    onSetAutomation: setAutomation,
+    onUpdateAutomationSettings: updateAutomationSettings,
+    onSetTrackMeta: setTrackMeta,
+    onFxChange: setTrackFx,
+    onSendChat: sendChat,
+    patterns: room?.patterns ?? [],
+    songOrder: room?.songOrder ?? [],
+    currentPatternId: pattern?.id ?? null,
+    onAddPattern: addPattern,
+    onRemovePattern: removePattern,
+    onReorderSong: reorderSong,
+    onRenamePattern: renamePattern,
+    onSeek: (position) => updateTransport({ position }),
+    onLoopRangeChange: (range) => updateTransport({ loopRange: range }),
+    loopRange: room?.transport.loopRange,
+    onNoteSelectionChange: (trackId, ids) => setNoteSelection({ trackId, ids }),
+    locators: room?.transport.locators,
+    onLocatorsChange: (locators) => updateTransport({ locators }),
+    followPlayhead,
+    onOpenWindow: handleOpenWindow,
+  };
+
+  if (popoutType) {
+    return (
+      <div className="popout-pane">
+        <WindowContent
+          win={{ id: 'popout', type: popoutType, title: popoutType, region: 'left' }}
+          deps={windowContentDeps}
+        />
+      </div>
+    );
+  }
 
   // Keyboard shortcuts: comprehensive control for power users
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      // Inside the piano roll, only the selection-scoped shortcuts apply — the
+      // rest are handled by the editor itself (and would fight its own keys).
+      const inPianoRoll = !!(e.target as HTMLElement)?.closest('.piano-roll-editor');
+      if (inPianoRoll && e.key !== 'l') return;
 
       // Undo/Redo
       if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
@@ -151,6 +223,23 @@ export default function App() {
       else if (e.key === 'm' && selectedTrack) {
         e.preventDefault();
         setTrackMeta(selectedTrack.id, { muted: !selectedTrack.muted });
+      }
+      // Solo/unsolo selected track
+      else if (e.key === 's' && selectedTrack) {
+        e.preventDefault();
+        setTrackMeta(selectedTrack.id, { solo: !selectedTrack.solo });
+      }
+      // Loop Selection — set loop range from the piano roll's note selection
+      else if (e.key === 'l' && room && noteSelection.ids.length > 0) {
+        e.preventDefault();
+        const pattern = getCurrentPattern(room);
+        const notes = pattern?.tracks.find((t) => t.id === noteSelection.trackId)?.notes ?? [];
+        const selected = notes.filter((n) => noteSelection.ids.includes(n.id));
+        if (selected.length > 0) {
+          const start = Math.min(...selected.map((n) => n.startStep));
+          const end = Math.max(...selected.map((n) => n.startStep + n.len));
+          updateTransport({ loopRange: { start, end } });
+        }
       }
       // Delete selected track
       else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTrack) {
@@ -194,7 +283,7 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [undo, redo, room, selectedTrack, updateTransport, setTrackMeta, removeTrack, resizePattern, reorderTrack, cycleTrack]);
+  }, [undo, redo, room, selectedTrack, updateTransport, setTrackMeta, removeTrack, resizePattern, reorderTrack, cycleTrack, noteSelection]);
 
   // --- Landing gate -----------------------------------------------------------
   // Must come AFTER every hook — React requires a stable hook order across
@@ -206,17 +295,69 @@ export default function App() {
   return (
     <div className="app">
       <header className="app-header">
-        <h1>Collab Sequencer</h1>
-        <span className="room-code" title="Share this code to invite others">
-          {roomCode}
-        </span>
+        <div className="app-header-brand">
+          <h1>Collab Sequencer</h1>
+          <div className="app-header-divider" />
+          <span className="room-code" title="Share this code to invite others">
+            {roomCode}
+          </span>
+        </div>
+        <div className="app-header-actions">
+        <div className="window-menu-wrap">
+          <button
+            className="btn-window-menu"
+            onClick={() => setShowWindowMenu((v) => !v)}
+            title="Open or restore a window"
+          >
+            ▦ Windows
+          </button>
+          {showWindowMenu && (
+            <div className="window-menu">
+              {REOPENABLE_TYPES.map((type) => (
+                <button
+                  key={type}
+                  className="window-menu-item"
+                  onClick={() => {
+                    handleOpenWindow(type);
+                    setShowWindowMenu(false);
+                  }}
+                >
+                  {WINDOW_TITLES[type]}
+                </button>
+              ))}
+              <div className="window-menu-divider" />
+              <button
+                className="window-menu-item"
+                onClick={() => {
+                  const name = prompt('Layout name');
+                  if (name?.trim()) windowManager.savePreset(name.trim());
+                  setShowWindowMenu(false);
+                }}
+              >
+                Save Layout
+              </button>
+              {windowManager.state.layoutPresets.map((preset) => (
+                <button
+                  key={preset.id}
+                  className="window-menu-item"
+                  onClick={() => {
+                    windowManager.applyPreset(preset);
+                    setShowWindowMenu(false);
+                  }}
+                >
+                  {preset.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
         <button
           className="btn-leave-room"
           onClick={() => {
-            // Warn if there are any tracks with active steps.
+            // Warn if any track actually has notes placed.
             const pattern = room ? getCurrentPattern(room) : null;
-            const hasActiveSteps = pattern?.tracks.some(t => t.steps.some(s => s)) ?? false;
-            if (hasActiveSteps) {
+            const hasNotesPlaced = pattern?.tracks.some(t => hasNotes(t.notes)) ?? false;
+            if (hasNotesPlaced) {
               if (!confirm('Leaving the room will not save your changes. Continue?')) {
                 return;
               }
@@ -228,8 +369,18 @@ export default function App() {
         >
           Leave Room
         </button>
+        </div>
         <PresenceBar users={users} status={status} />
       </header>
+
+      {/* Transient server rejections (note_overlap, unknown_track, …). Without this,
+          a rejected action looked identical to a dead UI — the user's "cannot place
+          notes" report had no visible cause. Auto-dismisses after 5s (see useRoom). */}
+      {notice && (
+        <div className="notice-banner" role="alert">
+          {notice}
+        </div>
+      )}
 
       {room ? (
         <>
@@ -240,101 +391,37 @@ export default function App() {
             onBpmChange={(bpm) => updateTransport({ bpm })}
             onSeek={(position) => updateTransport({ position })}
             onModeChange={(mode) => updateTransport({ mode })}
+            onLoopRangeChange={(range) => updateTransport({ loopRange: range })}
+            follow={followPlayhead}
+            onFollowChange={setFollowPlayhead}
+            steps={steps}
           />
 
-          <main className="app-main">
-            {pattern && (
-              <StepGrid
-                pattern={pattern}
-                engine={engine}
-                users={users}
-                currentUserId={userId}
-                onToggleStep={toggleStep}
-                onSetVelocity={setVelocity}
-                onAddTrack={addTrack}
-                onRemoveTrack={removeTrack}
-                onResizePattern={resizePattern}
-                onUpdateCursor={updateCursor}
-                onChangeResolution={changeResolution}
-                activeTrackId={selectedTrack?.id ?? null}
-                onSelectTrack={handleSelectTrack}
-              />
-            )}
-
-            <aside className="side-panel">
-              {room && (
-                <SongList
-                  patterns={room.patterns}
-                  songOrder={room.songOrder}
-                  currentPatternId={pattern?.id ?? null}
-                  onAddPattern={addPattern}
-                  onRemovePattern={removePattern}
-                  onReorderSong={reorderSong}
-                  onRenamePattern={renamePattern}
-                  onSelectPattern={() => {}}
-                />
-              )}
-
-              <div className="track-picker">
-                {pattern?.tracks.map((t) => (
-                  <button
-                    key={t.id}
-                    className={t.id === selectedTrack?.id ? 'active' : ''}
-                    onClick={() => handleSelectTrack(t.id)}
-                  >
-                    {t.name}
-                  </button>
-                ))}
-              </div>
-
-              {selectedTrack && (
-                <AutomationEditor
-                  track={selectedTrack}
-                  steps={steps}
-                  onSetLane={(trackId, lane) => setAutomation(trackId, lane)}
-                  onUpdateSettings={(trackId, settings) => updateAutomationSettings(trackId, settings)}
-                />
-              )}
-
-              {selectedTrack && (
-                <div className="track-controls">
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={selectedTrack.muted}
-                      onChange={(e) => setTrackMeta(selectedTrack.id, { muted: e.target.checked })}
-                    />
-                    Mute
-                  </label>
-                  <label>
-                    Vol
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.01}
-                      value={selectedTrack.volume}
-                      onChange={(e) => setTrackMeta(selectedTrack.id, { volume: Number(e.target.value) })}
-                    />
-                  </label>
-                </div>
-              )}
-
-              <ChatPanel messages={chatMessages} currentUserId={userId} onSend={sendChat} />
-            </aside>
-          </main>
-
-          {selectedTrack?.kind === 'piano' && pattern && (
-            <div className="piano-panel">
-              <PianoRoll
-                track={selectedTrack}
-                pattern={pattern}
-                engine={engine}
-                onSetStepNotes={setStepNotes}
-                onSetTrackNotes={setTrackNotes}
-              />
-            </div>
-          )}
+          <DockLayout
+            state={windowManager.state}
+            onFocus={windowManager.focusWindow}
+            onClose={windowManager.closeWindow}
+            onMove={windowManager.moveWindow}
+            onResizeRight={windowManager.resizeRight}
+            onResizeBottom={windowManager.resizeBottom}
+            onFloatWindow={windowManager.floatWindow}
+            onDockWindow={windowManager.dockWindow}
+            onMaximizeWindow={windowManager.maximizeWindow}
+            onRestoreLayout={windowManager.restoreLayout}
+            onPopoutWindow={(win) => {
+              const params = new URLSearchParams(location.search);
+              params.set('popout', win.type);
+              if (win.trackId) params.set('track', win.trackId);
+              params.set('popoutName', userName ?? '');
+              params.set('popoutUser', `${userId}-popout-${Date.now()}`);
+              window.open(`${location.pathname}?${params.toString()}`, '_blank', 'popup=yes,width=900,height=600');
+            }}
+            renderContent={(windowId) => {
+              const win = windowManager.state.windows[windowId];
+              if (!win) return null;
+              return <WindowContent win={win} deps={windowContentDeps} />;
+            }}
+          />
 
           <ShareBar engine={engine} onSaveSnapshot={() => saveSnapshot()} snapshotId={snapshotId} />
         </>
